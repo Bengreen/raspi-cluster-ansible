@@ -4,6 +4,8 @@ ansible_python_interpreter: /usr/bin/python3
 k8sAdminUser: k8sadmin
 kubeAdmReset: false
 
+k8sVersion: k8s_minor_version
+
 rpi_kernel:
   branch: rpi-6.18.y
   suffix: "-pg48"
@@ -17,3 +19,4 @@ rpi_kernel:
 kubernetes_version: "1.34.13-1.1"
 helm_version: v3.19.0
 docker_version: "5:29.10.2-1~debian.13~trixie"
+k8s_target_minor: "1.36"

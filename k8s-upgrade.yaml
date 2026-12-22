@@ -1,0 +1,653 @@
+---
+- name: "Phase 1 - Upgrade kubeadm and control plane to explicit target minor"
+  hosts: k8smaster
+  become: true
+  serial: 1
+  vars:
+    perform_upgrade: false
+    allow_kubeadm_downgrade: false
+    # Set k8s_target_minor in group_vars/all.yaml (e.g. "1.36" or "1.37") or via -e k8s_target_minor=...
+    kubeconfig_path: /etc/kubernetes/admin.conf
+    kubectl_delegate_host: gateway
+    k8s_keyring_path: /etc/apt/keyrings/kubernetes-apt-keyring.asc
+    k8s_repo_name: kubernetes
+    strip_deprecated_pod_infra_flag: true
+
+  pre_tasks:
+    - name: Require explicit k8s_target_minor var
+      ansible.builtin.assert:
+        that:
+          - k8s_target_minor is defined
+          - (k8s_target_minor | string | trim) | length > 0
+          - (k8s_target_minor | string | trim) is match('^[0-9]+\.[0-9]+$')
+        fail_msg: >-
+          k8s_target_minor must be explicitly set (e.g. in group_vars/all.yaml as "1.36" or via -e k8s_target_minor=1.36).
+
+    - name: Normalize k8s_target_minor fact
+      ansible.builtin.set_fact:
+        k8s_target_minor: "{{ k8s_target_minor | string | trim }}"
+
+    - name: Confirm off-node backup exists for today
+      ansible.builtin.stat:
+        path: "/srv/backups/k8s/{{ inventory_hostname }}/{{ ansible_date_time.date }}/etcd-snapshot.db"
+      delegate_to: "{{ kubectl_delegate_host }}"
+      register: backup_check
+      failed_when: not backup_check.stat.exists
+
+    - name: Detect currently installed kubeadm and kubelet versions
+      ansible.builtin.shell: |
+        set -euo pipefail
+        kubeadm_ver="$(dpkg-query -W -f='${Version}\n' kubeadm | cut -d- -f1)"
+        kubelet_ver="$(dpkg-query -W -f='${Version}\n' kubelet | cut -d- -f1)"
+        printf '%s|%s\n' "$kubeadm_ver" "$kubelet_ver"
+      args:
+        executable: /bin/bash
+      register: installed_k8s_versions
+      changed_when: false
+
+    - name: Evaluate control-plane target state
+      ansible.builtin.set_fact:
+        installed_kubeadm_ver: "{{ (installed_k8s_versions.stdout | trim).split('|')[0] }}"
+        installed_kubelet_ver: "{{ (installed_k8s_versions.stdout | trim).split('|')[1] }}"
+        installed_kubeadm_minor: "{{ ((installed_k8s_versions.stdout | trim).split('|')[0]).split('.')[0:2] | join('.') }}"
+        installed_kubelet_minor: "{{ ((installed_k8s_versions.stdout | trim).split('|')[1]).split('.')[0:2] | join('.') }}"
+        node_already_at_target: >-
+          {{
+            (((installed_k8s_versions.stdout | trim).split('|')[0]).split('.')[0:2] | join('.')) == k8s_target_minor
+            and (((installed_k8s_versions.stdout | trim).split('|')[1]).split('.')[0:2] | join('.')) == k8s_target_minor
+          }}
+
+    - name: Ensure /etc/apt/keyrings directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+      when: perform_upgrade | bool
+
+    - name: Install Kubernetes APT keyring for target minor
+      ansible.builtin.get_url:
+        url: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_target_minor }}/deb/Release.key"
+        dest: "{{ k8s_keyring_path }}"
+        mode: "0644"
+      when: perform_upgrade | bool
+
+    - name: Remove conflicting deb822 kubernetes.sources file if present
+      ansible.builtin.file:
+        path: "/etc/apt/sources.list.d/{{ k8s_repo_name }}.sources"
+        state: absent
+      when: perform_upgrade | bool
+
+    - name: Find stale Kubernetes APT source files
+      ansible.builtin.find:
+        paths: /etc/apt/sources.list.d
+        patterns:
+          - "*k8s*.list"
+          - "*k8s*.sources"
+      register: stale_k8s_repos
+      when: perform_upgrade | bool
+
+    - name: Remove stale Kubernetes APT source files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: >-
+        {{
+          stale_k8s_repos.files
+          | default([])
+          | map(attribute='path')
+          | reject('search', '_' ~ (k8s_target_minor | replace('.', '_')) ~ '_')
+          | list
+        }}
+      when: perform_upgrade | bool
+
+    - name: Replace kubernetes.list with single target minor repo (prevents line stacking)
+      ansible.builtin.copy:
+        dest: "/etc/apt/sources.list.d/{{ k8s_repo_name }}.list"
+        content: "deb [signed-by={{ k8s_keyring_path }}] https://pkgs.k8s.io/core:/stable:/v{{ k8s_target_minor }}/deb/ /\n"
+        owner: root
+        group: root
+        mode: "0644"
+      register: k8s_repo_updated
+      when: perform_upgrade | bool
+
+    - name: Refresh APT cache for target minor
+      ansible.builtin.apt:
+        update_cache: true
+      when: perform_upgrade | bool
+
+    - name: Resolve latest available kubeadm patch for target minor
+      ansible.builtin.shell: |
+        set -euo pipefail
+        apt-cache madison kubeadm \
+          | awk -F'|' -v minor="{{ k8s_target_minor }}" '
+              {
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2)
+                if ($2 ~ ("^" minor "\\.[0-9]+-")) print $2
+              }' \
+          | sort -V \
+          | tail -n 1
+      args:
+        executable: /bin/bash
+      register: resolved_kubeadm_pkg
+      changed_when: false
+      when:
+        - perform_upgrade | bool
+        - not (node_already_at_target | default(false) | bool)
+
+    - name: Set resolved control-plane version facts
+      ansible.builtin.set_fact:
+        target_pkg_version: "{{ resolved_kubeadm_pkg.stdout | trim }}"
+        target_kubeadm_version: "{{ (resolved_kubeadm_pkg.stdout | trim).split('-')[0] }}"
+      when:
+        - perform_upgrade | bool
+        - not (node_already_at_target | default(false) | bool)
+
+    - name: Fail if no candidate package exists for target minor
+      ansible.builtin.assert:
+        that:
+          - target_pkg_version | length > 0
+          - target_kubeadm_version is match('^[0-9]+\.[0-9]+\.[0-9]+$')
+        fail_msg: "No kubeadm candidate found for minor {{ k8s_target_minor }} on {{ inventory_hostname }}"
+      when:
+        - perform_upgrade | bool
+        - not (node_already_at_target | default(false) | bool)
+
+    - name: Guard against accidental kubeadm downgrade on control plane
+      ansible.builtin.assert:
+        that:
+          - (allow_kubeadm_downgrade | bool) or (target_pkg_version is version(installed_kubeadm_ver ~ '-0', '>='))
+        fail_msg: >-
+          Refusing to downgrade kubeadm on {{ inventory_hostname }}: installed={{ installed_kubeadm_ver }},
+          resolved target={{ target_pkg_version }}. Align k8s_target_minor with the control plane or pass -e allow_kubeadm_downgrade=true.
+      when:
+        - perform_upgrade | bool
+        - not (node_already_at_target | default(false) | bool)
+
+    - name: Show dry-run summary (no changes made)
+      ansible.builtin.debug:
+        msg: >-
+          Dry run on {{ inventory_hostname }}: kubeadm={{ installed_kubeadm_ver }},
+          kubelet={{ installed_kubelet_ver }}, explicit target minor={{ k8s_target_minor }}
+          {{ '(already at target minor; would skip)' if node_already_at_target else '(would upgrade control plane)' }}.
+          Re-run with -e perform_upgrade=true to execute.
+      when: not (perform_upgrade | bool)
+
+  tasks:
+    - name: Skip control-plane upgrade (already at target minor)
+      ansible.builtin.debug:
+        msg: >-
+          Skipping {{ inventory_hostname }}: kubeadm={{ installed_kubeadm_ver }} and
+          kubelet={{ installed_kubelet_ver }} are already on minor {{ k8s_target_minor }}.
+      when:
+        - perform_upgrade | bool
+        - node_already_at_target | default(false) | bool
+
+    - name: Execute control-plane upgrade tasks
+      when:
+        - perform_upgrade | bool
+        - not (node_already_at_target | default(false) | bool)
+      block:
+        - name: Unhold kubeadm package
+          ansible.builtin.dpkg_selections:
+            name: kubeadm
+            selection: install
+
+        - name: Install target kubeadm version
+          ansible.builtin.apt:
+            name: "kubeadm={{ target_pkg_version }}"
+            state: present
+            allow_downgrade: "{{ allow_kubeadm_downgrade | bool }}"
+
+        - name: Hold kubeadm package
+          ansible.builtin.dpkg_selections:
+            name: kubeadm
+            selection: hold
+
+        - name: Plan kubeadm upgrade
+          ansible.builtin.command:
+            cmd: "kubeadm upgrade plan v{{ target_kubeadm_version }}"
+          changed_when: false
+
+        - name: Apply kubeadm control-plane upgrade
+          ansible.builtin.command:
+            cmd: "kubeadm upgrade apply v{{ target_kubeadm_version }} --yes"
+
+        - name: Detect installed kubelet/kubectl packages on control plane
+          ansible.builtin.shell: |
+            set -euo pipefail
+            for pkg in kubelet kubectl; do
+              if dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
+                printf '%s\n' "$pkg"
+              fi
+            done
+          args:
+            executable: /bin/bash
+          register: installed_cp_k8s_pkgs
+          changed_when: false
+
+        - name: Unhold kubelet and kubectl on control plane
+          ansible.builtin.dpkg_selections:
+            name: "{{ item }}"
+            selection: install
+          loop: "{{ installed_cp_k8s_pkgs.stdout_lines }}"
+          when: installed_cp_k8s_pkgs.stdout_lines | length > 0
+
+        - name: Upgrade kubelet and kubectl to matching resolved version
+          ansible.builtin.apt:
+            name: "{{ installed_cp_k8s_pkgs.stdout_lines | map('regex_replace', '$', '=' ~ target_pkg_version) | list }}"
+            state: present
+            allow_downgrade: "{{ allow_kubeadm_downgrade | bool }}"
+          when: installed_cp_k8s_pkgs.stdout_lines | length > 0
+
+        - name: Hold kubelet and kubectl on control plane
+          ansible.builtin.dpkg_selections:
+            name: "{{ item }}"
+            selection: hold
+          loop: "{{ installed_cp_k8s_pkgs.stdout_lines }}"
+          when: installed_cp_k8s_pkgs.stdout_lines | length > 0
+
+        - name: Strip deprecated --pod-infra-container-image flag on control plane
+          ansible.builtin.replace:
+            path: "{{ item }}"
+            regexp: '\s*--pod-infra-container-image=[^"\s]+'
+            replace: ''
+            backup: true
+          loop:
+            - /var/lib/kubelet/kubeadm-flags.env
+            - /etc/default/kubelet
+          failed_when: false
+          when: strip_deprecated_pod_infra_flag | bool
+
+        - name: Reload systemd and restart kubelet
+          ansible.builtin.systemd:
+            name: kubelet
+            state: restarted
+            daemon_reload: true
+
+        - name: Wait for control plane node Ready
+          ansible.builtin.command:
+            cmd: "kubectl --kubeconfig={{ kubeconfig_path }} wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=30s"
+          register: cp_ready
+          until: cp_ready.rc == 0
+          retries: 12
+          delay: 15
+          changed_when: false
+
+- name: "Phase 2 - Rolling serial: 1 upgrade of worker nodes to explicit target minor"
+  hosts: k8sworker
+  become: true
+  serial: 1
+  vars:
+    perform_upgrade: false
+    allow_kubeadm_downgrade: false
+    # Set k8s_target_minor in group_vars/all.yaml (e.g. "1.36" or "1.37") or via -e k8s_target_minor=...
+    kubeconfig_path: /etc/kubernetes/admin.conf
+    kubectl_host: k8s100.k8s
+    k8s_keyring_path: /etc/apt/keyrings/kubernetes-apt-keyring.asc
+    k8s_repo_name: kubernetes
+    drain_timeout: 300s
+    drain_grace_period: 60
+    drain_force: false
+    drain_continue_on_failure: true
+    uncordon_after_partial_drain: false
+    strip_deprecated_pod_infra_flag: true
+
+  pre_tasks:
+    - name: Require explicit k8s_target_minor var
+      ansible.builtin.assert:
+        that:
+          - k8s_target_minor is defined
+          - (k8s_target_minor | string | trim) | length > 0
+          - (k8s_target_minor | string | trim) is match('^[0-9]+\.[0-9]+$')
+        fail_msg: >-
+          k8s_target_minor must be explicitly set (e.g. in group_vars/all.yaml as "1.36" or via -e k8s_target_minor=1.36).
+
+    - name: Normalize k8s_target_minor fact
+      ansible.builtin.set_fact:
+        k8s_target_minor: "{{ k8s_target_minor | string | trim }}"
+
+    - name: Detect currently installed kubeadm and kubelet versions on worker
+      ansible.builtin.shell: |
+        set -euo pipefail
+        kubeadm_ver="$(dpkg-query -W -f='${Version}\n' kubeadm | cut -d- -f1)"
+        kubelet_ver="$(dpkg-query -W -f='${Version}\n' kubelet | cut -d- -f1)"
+        printf '%s|%s\n' "$kubeadm_ver" "$kubelet_ver"
+      args:
+        executable: /bin/bash
+      register: installed_worker_versions
+      changed_when: false
+
+    - name: Query live Kubernetes API node version, Ready condition, and cordon status
+      ansible.builtin.shell: |
+        set -euo pipefail
+        node_json="$(kubectl --kubeconfig={{ kubeconfig_path }} get node {{ inventory_hostname }} -o json)"
+        kubelet_ver="$(printf '%s' "$node_json" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("status",{}).get("nodeInfo",{}).get("kubeletVersion",""))')"
+        ready_status="$(printf '%s' "$node_json" | python3 -c 'import sys,json; d=json.load(sys.stdin); conds=d.get("status",{}).get("conditions",[]); print(next((c.get("status","") for c in conds if c.get("type")=="Ready"),""))')"
+        unsched="$(printf '%s' "$node_json" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(str(bool(d.get("spec",{}).get("unschedulable",False))).lower())')"
+        printf '%s|%s|%s\n' "$kubelet_ver" "$ready_status" "$unsched"
+      args:
+        executable: /bin/bash
+      delegate_to: "{{ kubectl_host }}"
+      register: live_node_state
+      changed_when: false
+      failed_when: false
+
+    - name: Parse dpkg and live Kubernetes API node facts
+      ansible.builtin.set_fact:
+        installed_worker_kubeadm_ver: "{{ (installed_worker_versions.stdout | trim).split('|')[0] }}"
+        installed_worker_kubelet_ver: "{{ (installed_worker_versions.stdout | trim).split('|')[1] }}"
+        live_kubelet_version: "{{ ((live_node_state.stdout | default('||') | trim).split('|'))[0] | default('') }}"
+        live_node_ready: "{{ ((live_node_state.stdout | default('||') | trim).split('|'))[1] | default('') }}"
+        live_node_cordoned: "{{ (((live_node_state.stdout | default('||') | trim).split('|'))[2] | default('false')) == 'true' }}"
+        dpkg_at_target: >-
+          {{
+            (((installed_worker_versions.stdout | trim).split('|')[0]).split('.')[0:2] | join('.')) == k8s_target_minor
+            and (((installed_worker_versions.stdout | trim).split('|')[1]).split('.')[0:2] | join('.')) == k8s_target_minor
+          }}
+
+    - name: Evaluate worker convergence state
+      ansible.builtin.set_fact:
+        live_at_target: >-
+          {{
+            (live_kubelet_version is match('^v' ~ (k8s_target_minor | regex_escape) ~ '\.[0-9]+'))
+            and (live_node_ready == 'True')
+            and not (live_node_cordoned | bool)
+          }}
+        node_already_at_target: >-
+          {{
+            dpkg_at_target
+            and (
+              (live_node_state.rc | default(1)) != 0
+              or (
+                (live_kubelet_version is match('^v' ~ (k8s_target_minor | regex_escape) ~ '\.[0-9]+'))
+                and (live_node_ready == 'True')
+                and not (live_node_cordoned | bool)
+              )
+            )
+          }}
+
+    - name: Verify control plane already reached target minor
+      ansible.builtin.command:
+        cmd: "kubectl --kubeconfig={{ kubeconfig_path }} get node {{ kubectl_host }} -o jsonpath='{.status.nodeInfo.kubeletVersion}'"
+      delegate_to: "{{ kubectl_host }}"
+      register: master_kubelet_ver
+      changed_when: false
+      failed_when: "'v' ~ k8s_target_minor not in master_kubelet_ver.stdout"
+      when: perform_upgrade | bool
+
+    - name: Ensure /etc/apt/keyrings directory exists on worker
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+      when: perform_upgrade | bool
+
+    - name: Install Kubernetes APT keyring for target minor on worker
+      ansible.builtin.get_url:
+        url: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_target_minor }}/deb/Release.key"
+        dest: "{{ k8s_keyring_path }}"
+        mode: "0644"
+      when: perform_upgrade | bool
+
+    - name: Remove conflicting deb822 kubernetes.sources file on worker if present
+      ansible.builtin.file:
+        path: "/etc/apt/sources.list.d/{{ k8s_repo_name }}.sources"
+        state: absent
+      when: perform_upgrade | bool
+
+    - name: Find stale Kubernetes APT source files on worker
+      ansible.builtin.find:
+        paths: /etc/apt/sources.list.d
+        patterns:
+          - "*k8s*.list"
+          - "*k8s*.sources"
+      register: stale_k8s_repos
+      when: perform_upgrade | bool
+
+    - name: Remove stale Kubernetes APT source files on worker
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: >-
+        {{
+          stale_k8s_repos.files
+          | default([])
+          | map(attribute='path')
+          | reject('search', '_' ~ (k8s_target_minor | replace('.', '_')) ~ '_')
+          | list
+        }}
+      when: perform_upgrade | bool
+
+    - name: Replace kubernetes.list on worker with single target minor repo (prevents line stacking)
+      ansible.builtin.copy:
+        dest: "/etc/apt/sources.list.d/{{ k8s_repo_name }}.list"
+        content: "deb [signed-by={{ k8s_keyring_path }}] https://pkgs.k8s.io/core:/stable:/v{{ k8s_target_minor }}/deb/ /\n"
+        owner: root
+        group: root
+        mode: "0644"
+      register: k8s_repo_updated
+      when: perform_upgrade | bool
+
+    - name: Refresh APT cache for target minor on worker
+      ansible.builtin.apt:
+        update_cache: true
+      when: perform_upgrade | bool
+
+    - name: Resolve latest available kubeadm patch for target minor on worker
+      ansible.builtin.shell: |
+        set -euo pipefail
+        apt-cache madison kubeadm \
+          | awk -F'|' -v minor="{{ k8s_target_minor }}" '
+              {
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2)
+                if ($2 ~ ("^" minor "\\.[0-9]+-")) print $2
+              }' \
+          | sort -V \
+          | tail -n 1
+      args:
+        executable: /bin/bash
+      register: resolved_worker_pkg
+      changed_when: false
+      when:
+        - perform_upgrade | bool
+        - not (dpkg_at_target | default(false) | bool)
+
+    - name: Set resolved worker package version
+      ansible.builtin.set_fact:
+        target_pkg_version: "{{ resolved_worker_pkg.stdout | trim }}"
+      when:
+        - perform_upgrade | bool
+        - not (dpkg_at_target | default(false) | bool)
+
+    - name: Fail if no candidate package exists for target minor
+      ansible.builtin.assert:
+        that:
+          - target_pkg_version | length > 0
+        fail_msg: "No kubeadm candidate found for minor {{ k8s_target_minor }} on {{ inventory_hostname }}"
+      when:
+        - perform_upgrade | bool
+        - not (dpkg_at_target | default(false) | bool)
+
+    - name: Guard against accidental kubeadm downgrade on worker
+      ansible.builtin.assert:
+        that:
+          - (allow_kubeadm_downgrade | bool) or (target_pkg_version is version(installed_worker_kubeadm_ver ~ '-0', '>='))
+        fail_msg: >-
+          Refusing to downgrade kubeadm on {{ inventory_hostname }}: installed={{ installed_worker_kubeadm_ver }},
+          resolved target={{ target_pkg_version }}. Align k8s_target_minor with the control plane or pass -e allow_kubeadm_downgrade=true.
+      when:
+        - perform_upgrade | bool
+        - not (dpkg_at_target | default(false) | bool)
+
+    - name: Show dry-run summary (no changes made)
+      ansible.builtin.debug:
+        msg: >-
+          Dry run on {{ inventory_hostname }}: dpkg kubeadm={{ installed_worker_kubeadm_ver }}
+          kubelet={{ installed_worker_kubelet_ver }}, live={{ live_kubelet_version | default('unknown') }}
+          Ready={{ live_node_ready | default('unknown') }} cordoned={{ live_node_cordoned | default(false) }},
+          target={{ k8s_target_minor }}
+          {{ '(already converged; would skip)' if node_already_at_target else '(would finish convergence or cordon/drain and upgrade)' }}.
+          Re-run with -e perform_upgrade=true to execute.
+      when: not (perform_upgrade | bool)
+
+  tasks:
+    - name: Skip worker upgrade (dpkg and live API state already at target minor)
+      ansible.builtin.debug:
+        msg: >-
+          Skipping {{ inventory_hostname }}: kubeadm={{ installed_worker_kubeadm_ver }},
+          kubelet={{ installed_worker_kubelet_ver }}, live={{ live_kubelet_version }} (Ready={{ live_node_ready }}).
+      when:
+        - perform_upgrade | bool
+        - node_already_at_target | default(false) | bool
+
+    - name: Recover/converge worker already at target dpkg minor but NotReady/cordoned/stale API version
+      when:
+        - perform_upgrade | bool
+        - dpkg_at_target | default(false) | bool
+        - not (node_already_at_target | default(false) | bool)
+      block:
+        - name: Strip deprecated --pod-infra-container-image flag on worker
+          ansible.builtin.replace:
+            path: "{{ item }}"
+            regexp: '\s*--pod-infra-container-image=[^"\s]+'
+            replace: ''
+            backup: true
+          loop:
+            - /var/lib/kubelet/kubeadm-flags.env
+            - /etc/default/kubelet
+          failed_when: false
+          when: strip_deprecated_pod_infra_flag | bool
+
+        - name: Apply kubeadm node config upgrade on stalled worker
+          ansible.builtin.command:
+            cmd: kubeadm upgrade node
+
+        - name: Reload systemd and restart kubelet on stalled worker
+          ansible.builtin.systemd:
+            name: kubelet
+            state: restarted
+            daemon_reload: true
+
+        - name: Wait for recovered worker node Ready
+          ansible.builtin.command:
+            cmd: "kubectl --kubeconfig={{ kubeconfig_path }} wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=180s"
+          delegate_to: "{{ kubectl_host }}"
+          changed_when: false
+
+        - name: Uncordon recovered worker node
+          ansible.builtin.command:
+            cmd: "kubectl --kubeconfig={{ kubeconfig_path }} uncordon {{ inventory_hostname }}"
+          delegate_to: "{{ kubectl_host }}"
+
+    - name: Execute worker upgrade tasks
+      when:
+        - perform_upgrade | bool
+        - not (dpkg_at_target | default(false) | bool)
+      block:
+        - name: Cordon worker node
+          ansible.builtin.command:
+            cmd: "kubectl --kubeconfig={{ kubeconfig_path }} cordon {{ inventory_hostname }}"
+          delegate_to: "{{ kubectl_host }}"
+
+        - name: Drain worker node (allow controlled continuation on PDB stall)
+          block:
+            - name: Drain worker node respecting PDBs and local storage
+              ansible.builtin.command:
+                cmd: >-
+                  kubectl --kubeconfig={{ kubeconfig_path }} drain {{ inventory_hostname }}
+                  --ignore-daemonsets
+                  --delete-emptydir-data
+                  {{ '--force' if (drain_force | bool) else '' }}
+                  --timeout={{ drain_timeout }}
+                  --grace-period={{ drain_grace_period }}
+              delegate_to: "{{ kubectl_host }}"
+              register: drain_result
+
+            - name: Mark worker drain as complete
+              ansible.builtin.set_fact:
+                worker_drain_complete: true
+          rescue:
+            - name: Fail if continuing past drain failures is disabled
+              ansible.builtin.fail:
+                msg: "Drain failed on {{ inventory_hostname }} (likely PDB/eviction block) and drain_continue_on_failure is false."
+              when: not (drain_continue_on_failure | bool)
+
+            - name: Record partial drain and warn before continuing upgrade
+              ansible.builtin.set_fact:
+                worker_drain_complete: false
+
+            - name: Warn that PDB/eviction blocked full drain
+              ansible.builtin.debug:
+                msg: >-
+                  WARNING: Drain on {{ inventory_hostname }} did not complete (likely PDB).
+                  Continuing package/kubelet upgrade without modifying PDBs.
+                  Check: kubectl --kubeconfig={{ kubeconfig_path }} get pdb -A
+
+
+        - name: Detect installed Kubernetes packages on worker
+          ansible.builtin.shell: |
+            set -euo pipefail
+            for pkg in kubeadm kubelet kubectl; do
+              if dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -qE '^(install|hold) ok installed$'; then
+                printf '%s\n' "$pkg"
+              fi
+            done
+          args:
+            executable: /bin/bash
+          register: installed_worker_k8s_pkgs
+          changed_when: false
+
+        - name: Unhold installed Kubernetes packages on worker
+          ansible.builtin.dpkg_selections:
+            name: "{{ item }}"
+            selection: install
+          loop: "{{ installed_worker_k8s_pkgs.stdout_lines }}"
+          when: installed_worker_k8s_pkgs.stdout_lines | length > 0
+
+        - name: Upgrade installed Kubernetes packages to resolved patch
+          ansible.builtin.apt:
+            name: "{{ installed_worker_k8s_pkgs.stdout_lines | map('regex_replace', '$', '=' ~ target_pkg_version) | list }}"
+            state: present
+            allow_downgrade: "{{ allow_kubeadm_downgrade | bool }}"
+          when: installed_worker_k8s_pkgs.stdout_lines | length > 0
+
+        - name: Hold installed Kubernetes packages on worker
+          ansible.builtin.dpkg_selections:
+            name: "{{ item }}"
+            selection: hold
+          loop: "{{ installed_worker_k8s_pkgs.stdout_lines }}"
+          when: installed_worker_k8s_pkgs.stdout_lines | length > 0
+
+        - name: Strip deprecated --pod-infra-container-image flag on worker
+          ansible.builtin.replace:
+            path: "{{ item }}"
+            regexp: '\s*--pod-infra-container-image=[^"\s]+'
+            replace: ''
+            backup: true
+          loop:
+            - /var/lib/kubelet/kubeadm-flags.env
+            - /etc/default/kubelet
+          failed_when: false
+          when: strip_deprecated_pod_infra_flag | bool
+
+        - name: Apply kubeadm node config upgrade
+          ansible.builtin.command:
+            cmd: kubeadm upgrade node
+
+        - name: Reload systemd and restart kubelet
+          ansible.builtin.systemd:
+            name: kubelet
+            state: restarted
+            daemon_reload: true
+
+        - name: Wait for worker node Ready
+          ansible.builtin.command:
+            cmd: "kubectl --kubeconfig={{ kubeconfig_path }} wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=180s"
+          delegate_to: "{{ kubectl_host }}"
+          changed_when: false
+
+        - name: Uncordon worker node
+          ansible.builtin.command:
+            cmd: "kubectl --kubeconfig={{ kubeconfig_path }} uncordon {{ inventory_hostname }}"
+          delegate_to: "{{ kubectl_host }}"
+          when: (worker_drain_complete | default(false)) or (uncordon_after_partial_drain | default(false) | bool)

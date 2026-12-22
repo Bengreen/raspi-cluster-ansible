@@ -1,7 +1,6 @@
 ---
 - hosts: rpinodes
   tags: [install]
-  vars:
   roles:
     - hostname
     - role: pyfan

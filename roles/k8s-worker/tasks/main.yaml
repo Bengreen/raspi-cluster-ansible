@@ -3,7 +3,7 @@
   debug:
     msg: "k8sMasterToken {{ hostvars['k8s100.k8s']['k8sMasterToken'] }}"
 
-- name: Setp bridge forwarding
+- name: Setup bridge forwarding
   sysctl:
     name: net.bridge.bridge-nf-call-iptables
     value: '1'

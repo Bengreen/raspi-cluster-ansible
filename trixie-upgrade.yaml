@@ -1,190 +1,249 @@
 ---
-- name: Upgrade Kubernetes workers to Debian Trixie
-  hosts: k8sworker
-  serial: 1
+- name: "Upgrade Debian Bookworm nodes to Debian Trixie & finish cleanup (safe, serial: 1)"
+  hosts: "{{ target_hosts | default('rpinodes') }}"
   become: true
-  gather_facts: true
-
+  serial: 1
   vars:
-    target_suite: trixie
-    drain_timeout: 300s
-    # Set to true only when you are ready to mutate sources and upgrade
     perform_upgrade: false
-    # Adjust if your nodes use DEB822 .sources instead of /etc/apt/sources.list
-    apt_sources_file: /etc/apt/sources.list
-    kubeconfig_admin_path: /etc/kubernetes/admin.conf
-    apt_env:
-      DEBIAN_FRONTEND: noninteractive
-      APT_LISTCHANGES_FRONTEND: none
+    # Update dietpi.list from bookworm -> trixie (verified /dists/trixie exists)
+    update_dietpi_repo: true
+    # Disable archive.raspberrypi.com bookworm sources (avoids Trixie sqv SHA-1 errors)
+    disable_bookworm_raspi_repo: true
+    # Move aside any other non-dietpi/non-k8s apt source files referencing bookworm
+    disable_other_bookworm_sources: true
+    # Store quarantined source files outside /etc/apt/sources.list.d/
+    apt_source_backup_dir: /var/backups/raspi-cluster-ansible/apt-sources
+    # Repair interrupted dpkg / broken dependencies before dist-upgrade
+    repair_dpkg: true
+    # Flush /var/lib/apt/lists before refreshing so retired repos leave no stale cache
+    purge_stale_apt_lists: true
+    # Hold Kubernetes packages during OS upgrade so APT never mixes OS + k8s upgrades
+    hold_k8s_packages: true
+    k8s_packages:
+      - kubeadm
+      - kubelet
+      - kubectl
+    reboot_if_required: true
+    reboot_timeout: 300
 
   pre_tasks:
-    - name: Abort if host is not currently Debian Bookworm or Trixie
-      ansible.builtin.assert:
-        that:
-          - ansible_distribution == "Debian"
-          - ansible_distribution_major_version in ["12", "13"]
-        fail_msg: "Unexpected OS: {{ ansible_distribution }} {{ ansible_distribution_version }}"
-
-    - name: Check available root filesystem space (MB)
-      ansible.builtin.shell:
-        cmd: df -P -m / | awk 'NR > 1 && NF >= 4 { avail = $(NF-2) } END { print avail + 0 }'
-      register: root_free_mb
-      changed_when: false
-
-    - name: Require at least 3 GB free on /
-      ansible.builtin.assert:
-        that:
-          - (root_free_mb.stdout | int) >= 3072
-        fail_msg: "Insufficient space on /: {{ root_free_mb.stdout | default('0') }} MB free (need >= 3072 MB)"
-
-    - name: Check for held APT packages
+    - name: Check current Debian codename
       ansible.builtin.command:
-        cmd: apt-mark showhold
-      register: held_pkgs
-      changed_when: false
-
-    - name: Fail if any packages are on hold
-      ansible.builtin.assert:
-        that:
-          - held_pkgs.stdout | trim == ""
-        fail_msg: "Held packages found on {{ inventory_hostname }}: {{ held_pkgs.stdout }}"
-
-  tasks:
-    - name: Skip upgrade tasks when already on Trixie
-      when: ansible_distribution_major_version == "13"
-      ansible.builtin.debug:
-        msg: "{{ inventory_hostname }} is already on Debian Trixie"
-
-    - name: Execute Bookworm to Trixie upgrade
-      when:
-        - ansible_distribution_major_version == "12"
-        - perform_upgrade | bool
-      block:
-
-        - name: Cordon worker from control plane
-          ansible.builtin.command:
-            cmd: "kubectl cordon {{ inventory_hostname }}"
-          delegate_to: "{{ groups['k8smaster'][0] }}"
-          become: true
-          environment:
-            KUBECONFIG: "{{ kubeconfig_admin_path }}"
-
-        - name: Drain worker workloads
-          ansible.builtin.command:
-            cmd: >-
-              kubectl drain {{ inventory_hostname }}
-              --ignore-daemonsets
-              --delete-emptydir-data
-              --timeout={{ drain_timeout }}
-          delegate_to: "{{ groups['k8smaster'][0] }}"
-          become: true
-          environment:
-            KUBECONFIG: "{{ kubeconfig_admin_path }}"
-          register: drain_result
-          failed_when: false
-
-        - name: Warn if drain did not complete cleanly
-          ansible.builtin.debug:
-            msg: "Drain on {{ inventory_hostname }} returned rc={{ drain_result.rc }}; continuing upgrade anyway (check confluent/longhorn PDBs)"
-          when: drain_result.rc != 0
-
-        - name: Back up APT sources before switching to Trixie
-          ansible.builtin.copy:
-            src: "{{ apt_sources_file }}"
-            dest: "/root/apt-sources-bookworm.bak"
-            remote_src: true
-            mode: "0644"
-
-        - name: Rewrite bookworm references to trixie in sources.list
-          ansible.builtin.replace:
-            path: "{{ apt_sources_file }}"
-            regexp: '\bbookworm\b'
-            replace: "{{ target_suite }}"
-          check_mode: false
-
-        - name: Update APT cache for Trixie
-          ansible.builtin.apt:
-            update_cache: true
-            cache_valid_time: 0
-          environment: "{{ apt_env }}"
-
-        - name: Pre-download Trixie upgrade packages
-          ansible.builtin.command:
-            cmd: apt-get -y --download-only upgrade --without-new-pkgs
-          environment: "{{ apt_env }}"
-          changed_when: false
-
-        - name: Stage 1 - minimal upgrade without new packages
-          ansible.builtin.command:
-            cmd: >-
-              apt-get -y
-              -o Dpkg::Options::="--force-confdef"
-              -o Dpkg::Options::="--force-confold"
-              upgrade --without-new-pkgs
-          environment: "{{ apt_env }}"
-
-        - name: Stage 2 - full release upgrade to Trixie
-          ansible.builtin.command:
-            cmd: >-
-              apt-get -y
-              -o Dpkg::Options::="--force-confdef"
-              -o Dpkg::Options::="--force-confold"
-              full-upgrade
-          environment: "{{ apt_env }}"
-
-        - name: Reboot worker into Trixie kernel and userspace
-          ansible.builtin.reboot:
-            reboot_timeout: 600
-            msg: "Rebooting {{ inventory_hostname }} after Trixie upgrade"
-
-        - name: Wait for kubelet to report Ready
-          ansible.builtin.command:
-            cmd: "kubectl wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=300s"
-          delegate_to: "{{ groups['k8smaster'][0] }}"
-          become: true
-          environment:
-            KUBECONFIG: "{{ kubeconfig_admin_path }}"
-          register: node_ready
-          retries: 10
-          delay: 15
-          until: node_ready.rc == 0
-
-        - name: Uncordon worker
-          ansible.builtin.command:
-            cmd: "kubectl uncordon {{ inventory_hostname }}"
-          delegate_to: "{{ groups['k8smaster'][0] }}"
-          become: true
-          environment:
-            KUBECONFIG: "{{ kubeconfig_admin_path }}"
-
-      rescue:
-        - name: Uncordon worker on failure so manual recovery is visible
-          ansible.builtin.command:
-            cmd: "kubectl uncordon {{ inventory_hostname }}"
-          delegate_to: "{{ groups['k8smaster'][0] }}"
-          become: true
-          environment:
-            KUBECONFIG: "{{ kubeconfig_admin_path }}"
-          failed_when: false
-
-        - name: Fail play after rescue cleanup
-          ansible.builtin.fail:
-            msg: "Upgrade failed on {{ inventory_hostname }}; check journalctl and /root/apt-sources-bookworm.bak"
-
-  post_tasks:
-    - name: Re-gather facts after upgrade
-      ansible.builtin.setup:
-
-    - name: Check for failed systemd units
-      ansible.builtin.command:
-        cmd: systemctl --failed --no-legend
-      register: failed_units
+        cmd: "lsb_release -sc"
+      register: debian_codename
       changed_when: false
       failed_when: false
 
-    - name: Report post-upgrade status
+    - name: Fallback to /etc/os-release if lsb_release is absent
+      ansible.builtin.shell: |
+        set -euo pipefail
+        . /etc/os-release
+        echo "${VERSION_CODENAME:-unknown}"
+      args:
+        executable: /bin/bash
+      register: os_release_codename
+      changed_when: false
+      when: debian_codename.rc != 0 or (debian_codename.stdout | trim | length == 0)
+
+    - name: Set normalized current codename fact
+      ansible.builtin.set_fact:
+        current_codename: >-
+          {{
+            (debian_codename.stdout | trim)
+            if (debian_codename.rc == 0 and (debian_codename.stdout | trim | length > 0))
+            else (os_release_codename.stdout | trim)
+          }}
+
+    - name: Audit dpkg state and stale bookworm APT references
+      ansible.builtin.shell: |
+        set -euo pipefail
+        echo "=== dpkg --audit ==="
+        dpkg --audit 2>&1 || true
+        echo "=== active sources with bookworm ==="
+        grep -rnE '\bbookworm\b' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null || true
+        echo "=== preferences with bookworm ==="
+        grep -rnE '\bbookworm\b' /etc/apt/preferences /etc/apt/preferences.d/ 2>/dev/null || true
+      args:
+        executable: /bin/bash
+      register: trixie_audit
+      changed_when: false
+
+    - name: Check if raspi.list exists
+      ansible.builtin.stat:
+        path: /etc/apt/sources.list.d/raspi.list
+      register: raspi_list_stat
+
+    - name: Check if dietpi.list exists
+      ansible.builtin.stat:
+        path: /etc/apt/sources.list.d/dietpi.list
+      register: dietpi_list_stat
+
+    - name: Show dry-run summary (no changes made)
       ansible.builtin.debug:
-        msg:
-          - "Host: {{ inventory_hostname }} -> {{ ansible_distribution }} {{ ansible_distribution_version }}"
-          - "Python3: {{ ansible_facts['python']['executable'] | default('/usr/bin/python3') }}"
-          - "Failed units: {{ failed_units.stdout_lines | default([]) }}"
+        msg: >-
+          Dry run on {{ inventory_hostname }}: codename={{ current_codename }},
+          raspi.list={{ 'present' if raspi_list_stat.stat.exists else 'absent' }},
+          dietpi.list={{ 'present' if dietpi_list_stat.stat.exists else 'absent' }},
+          update_dietpi_repo={{ update_dietpi_repo }},
+          audit_lines={{ trixie_audit.stdout_lines | length }}.
+          Re-run with -e perform_upgrade=true to execute.
+      when: not (perform_upgrade | bool)
+
+  tasks:
+    - name: Execute Trixie cleanup, upgrade, and verification
+      when: perform_upgrade | bool
+      block:
+        - name: Hold Kubernetes packages during OS upgrade
+          ansible.builtin.dpkg_selections:
+            name: "{{ item }}"
+            selection: hold
+          loop: "{{ k8s_packages }}"
+          failed_when: false
+          when: hold_k8s_packages | bool
+
+        - name: Ensure APT source backup directory exists
+          ansible.builtin.file:
+            path: "{{ apt_source_backup_dir }}"
+            state: directory
+            mode: "0755"
+
+        - name: Repair interrupted dpkg state and broken dependencies
+          ansible.builtin.shell: |
+            set -euo pipefail
+            if [ -n "$(dpkg --audit 2>&1)" ]; then
+              DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef,force-confold
+              DEBIAN_FRONTEND=noninteractive apt-get -f install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+            fi
+          args:
+            executable: /bin/bash
+          when: repair_dpkg | bool
+
+        - name: Quarantine legacy .bak.* source files out of /etc/apt/sources.list.d
+          ansible.builtin.shell: |
+            set -euo pipefail
+            shopt -s nullglob
+            for f in /etc/apt/sources.list.d/*.bak*; do
+              mv "$f" "{{ apt_source_backup_dir }}/$(basename "$f")"
+              echo "Moved $f"
+            done
+          args:
+            executable: /bin/bash
+          register: bak_move
+          changed_when: "'Moved ' in bak_move.stdout"
+
+        - name: Disable legacy bookworm raspi sources (list and deb822)
+          ansible.builtin.shell: |
+            set -euo pipefail
+            ts="$(date +%Y%m%d%H%M%S)"
+            for f in /etc/apt/sources.list.d/raspi.list /etc/apt/sources.list.d/raspi.sources; do
+              if [ -e "$f" ]; then
+                mv "$f" "{{ apt_source_backup_dir }}/$(basename "$f").bak.${ts}"
+                echo "Moved $f"
+              fi
+            done
+          args:
+            executable: /bin/bash
+          register: raspi_cleanup
+          changed_when: "'Moved ' in raspi_cleanup.stdout"
+          when: disable_bookworm_raspi_repo | bool
+
+        - name: Quarantine any other non-dietpi/non-k8s source files referencing bookworm
+          ansible.builtin.shell: |
+            set -euo pipefail
+            ts="$(date +%Y%m%d%H%M%S)"
+            shopt -s nullglob
+            for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+              base="$(basename "$f")"
+              case "$base" in
+                dietpi.*|kubernetes.*)
+                  continue
+                  ;;
+              esac
+              if grep -qE '\bbookworm\b' "$f"; then
+                mv "$f" "{{ apt_source_backup_dir }}/${base}.bak.${ts}"
+                echo "Moved $f"
+              fi
+            done
+          args:
+            executable: /bin/bash
+          register: other_sources_cleanup
+          changed_when: "'Moved ' in other_sources_cleanup.stdout"
+          when: disable_other_bookworm_sources | bool
+
+        - name: Switch /etc/apt/sources.list from bookworm to trixie
+          ansible.builtin.replace:
+            path: /etc/apt/sources.list
+            regexp: '\bbookworm\b'
+            replace: 'trixie'
+          failed_when: false
+
+        - name: Backup and switch /etc/apt/sources.list.d/dietpi.list from bookworm to trixie
+          ansible.builtin.copy:
+            src: /etc/apt/sources.list.d/dietpi.list
+            dest: "{{ apt_source_backup_dir }}/dietpi.list.bookworm.bak"
+            remote_src: true
+            mode: "0644"
+          when:
+            - update_dietpi_repo | bool
+            - dietpi_list_stat.stat.exists
+
+        - name: Rewrite /etc/apt/sources.list.d/dietpi.list suite to trixie
+          ansible.builtin.replace:
+            path: /etc/apt/sources.list.d/dietpi.list
+            regexp: '\bbookworm\b'
+            replace: 'trixie'
+          when:
+            - update_dietpi_repo | bool
+            - dietpi_list_stat.stat.exists
+
+        - name: Purge stale APT list files so retired repos cannot leave errors
+          ansible.builtin.shell: |
+            set -euo pipefail
+            find /var/lib/apt/lists -maxdepth 1 -type f -delete
+          args:
+            executable: /bin/bash
+          when: purge_stale_apt_lists | bool
+
+        - name: Update APT cache with explicit error output
+          ansible.builtin.shell: |
+            set -euo pipefail
+            apt-get update 2>&1
+          args:
+            executable: /bin/bash
+          register: apt_update_out
+          retries: 3
+          delay: 5
+          until: apt_update_out.rc == 0
+          changed_when: false
+
+        - name: Run full-upgrade to Debian Trixie
+          ansible.builtin.apt:
+            upgrade: dist
+            dpkg_options: 'force-confdef,force-confold'
+          register: dist_upgrade_result
+          when: current_codename != 'trixie'
+
+        - name: Run routine dist-upgrade on already-Trixie nodes
+          ansible.builtin.apt:
+            upgrade: dist
+            dpkg_options: 'force-confdef,force-confold'
+          register: routine_upgrade_result
+          when: current_codename == 'trixie'
+
+        - name: Autoremove unused packages
+          ansible.builtin.apt:
+            autoremove: true
+            purge: false
+
+        - name: Check if reboot is required
+          ansible.builtin.stat:
+            path: /var/run/reboot-required
+          register: reboot_required_file
+
+        - name: Reboot node if required
+          ansible.builtin.reboot:
+            reboot_timeout: "{{ reboot_timeout }}"
+            msg: "Rebooting after Debian Trixie upgrade/cleanup"
+          when:
+            - reboot_if_required | bool
+            - reboot_required_file.stat.exists

@@ -1,138 +1,121 @@
+---
+- name: Assert kubernetes_version is set
+  ansible.builtin.assert:
+    that:
+      - kubernetes_version is defined
+      - kubernetes_version | length > 0
+    fail_msg: "kubernetes_version must be explicitly set for k8s-base"
 
-- name: Install kubelet kubeadm
-  apt:
-    name: "{{ packages }}"
-    update_cache: yes
+- name: Install kubelet, kubeadm, containerd, and iSCSI dependencies
+  ansible.builtin.apt:
+    name:
+      - "kubelet={{ kubernetes_version }}"
+      - "kubeadm={{ kubernetes_version }}"
+      - containernetworking-plugins
+      - containerd.io
+      - open-iscsi
+    update_cache: true
     state: present
-  vars:
-    packages:
-    - kubelet={{ kubernetes_version }}
-    - kubeadm={{ kubernetes_version }}
-    - containernetworking-plugins
-    - containerd.io
-    - open-iscsi
 
-- name: modules-load.d
-  copy:
+- name: Install modules-load.d config for Kubernetes
+  ansible.builtin.copy:
     dest: /etc/modules-load.d/k8s.conf
     src: files/modules-load.d/k8s.conf
     owner: root
     group: root
-    mode: '0644'
-  register: modulesLoad
+    mode: "0644"
+  register: modules_load
 
-- name: modprobe overlay
-  shell: modprobe overlay && modprobe br_netfilter
-  become: true
-  become_user: root
-  when: modulesLoad.changed
+- name: Load overlay and br_netfilter kernel modules
+  ansible.builtin.shell: modprobe overlay && modprobe br_netfilter
+  when: modules_load.changed
 
-- name: sysctrl.d
-  copy:
+- name: Install sysctl.d config for Kubernetes
+  ansible.builtin.copy:
     dest: /etc/sysctl.d/k8s.conf
     src: files/sysctl.d/k8s.conf
     owner: root
     group: root
-    mode: '0644'
-  register: sysctrl
+    mode: "0644"
+  register: sysctl_conf
 
-- name: sysctrl system
-  shell: sysctl --system
-  become: true
-  become_user: root
-  when: sysctrl.changed
+- name: Apply sysctl settings
+  ansible.builtin.shell: sysctl --system
+  when: sysctl_conf.changed
 
-- name: Setup net sysctl rules
-  sysctl:
+- name: Ensure required network sysctl rules are set
+  ansible.posix.sysctl:
     name: "{{ item }}"
-    value: '1'
+    value: "1"
     state: present
-  with_items:
-  - net.bridge.bridge-nf-call-iptables
-  - net.bridge.bridge-nf-call-ip6tables
-  - net.ipv4.ip_forward
+  loop:
+    - net.bridge.bridge-nf-call-iptables
+    - net.bridge.bridge-nf-call-ip6tables
+    - net.ipv4.ip_forward
 
-
-- name: Enable CriCtrl
-  copy:
+- name: Install crictl config
+  ansible.builtin.copy:
     src: files/crictl.yaml
     dest: /etc/crictl.yaml
     owner: root
     group: root
-    mode: '0644'
-  register: containerdConfig
+    mode: "0644"
+  register: crictl_cfg
 
-- name: Enable CRI plugins
-  copy:
+- name: Install containerd config
+  ansible.builtin.copy:
     src: files/containerd/config.toml
     dest: /etc/containerd/config.toml
     owner: root
     group: root
-    mode: '0644'
-  register: containerdConfig
+    mode: "0644"
+  register: containerd_cfg
 
-- name: Add containerd hosts
-  copy:
+- name: Install containerd registry certs.d configs
+  ansible.builtin.copy:
     src: files/containerd/certs.d
     dest: /etc/containerd/
     owner: root
     group: root
-    mode: '0644'
-    directory_mode: '0755'
-  register: containerdConfig
+    mode: "0644"
+    directory_mode: "0755"
+  register: containerd_certs
 
-# - name: Enable CRI plugin
-#   lineinfile:
-#     path: /etc/containerd/config.toml
-#     regexp: '^disabled_plugins = *'
-#     line: disabled_plugins = []
-#   register: containerdConfig
+- name: Restart containerd when config changes
+  ansible.builtin.systemd:
+    name: containerd
+    state: restarted
+    daemon_reload: true
+  when: >
+    crictl_cfg.changed or
+    containerd_cfg.changed or
+    containerd_certs.changed
 
-
-- name: Clear Kube
+- name: Reset Kubernetes and CNI state when explicitly requested
+  when: kubeAdmReset | default(false) | bool
   block:
-  - name: kubeadm reset
-    command: kubeadm reset -f
+    - name: Run kubeadm reset
+      ansible.builtin.command: kubeadm reset -f
 
-  - name: Clear CNI
-    file:
-      state: absent
-      path: /etc/cni/net.d
+    - name: Remove CNI configuration directory
+      ansible.builtin.file:
+        state: absent
+        path: /etc/cni/net.d
 
-  - name: Clear cni network
-    command: ip link delete cni0
-    ignore_errors: yes
+    - name: Remove CNI and Flannel interfaces
+      ansible.builtin.command: "ip link delete {{ item }}"
+      loop:
+        - cni0
+        - flannel.1
+      register: link_del
+      failed_when: false
+      changed_when: link_del.rc == 0
 
-  - name: Clear flannel network
-    command: ip link delete flannel.1
-    ignore_errors: yes
-
-  - name: reset iptables
-    command:
-      cmd: "{{ item }}"
-    with_items:
-      - iptables -P INPUT ACCEPT
-      - iptables -P FORWARD ACCEPT
-      - iptables -P OUTPUT ACCEPT
-      - iptables-legacy -P INPUT ACCEPT
-      - iptables-legacy -P FORWARD ACCEPT
-      - iptables-legacy -P OUTPUT ACCEPT
-      - iptables -Z
-      - iptables -F
-      - iptables -t nat -F
-      - iptables -t mangle -F
-      - iptables -X
-      - iptables-legacy -Z
-      - iptables-legacy -F
-      - iptables-legacy -t nat -F
-      - iptables-legacy -t mangle -F
-      - iptables-legacy -X
-
-  when: kubeAdmReset
-
-# - name: Restart containerd
-#   systemd:
-#     name: containerd
-#     state: restarted
-#     daemon_reload: yes
-#   when: containerdConfig.changed
+    - name: Flush iptables and iptables-legacy chains
+      ansible.builtin.shell: "{{ item }}"
+      loop:
+        - iptables -P INPUT ACCEPT && iptables -P FORWARD ACCEPT && iptables -P OUTPUT ACCEPT
+        - iptables-legacy -P INPUT ACCEPT && iptables-legacy -P FORWARD ACCEPT && iptables-legacy -P OUTPUT ACCEPT
+        - iptables -t nat -F && iptables -t mangle -F && iptables -F && iptables -X
+        - iptables-legacy -t nat -F && iptables-legacy -t mangle -F && iptables-legacy -F && iptables-legacy -X
+      failed_when: false

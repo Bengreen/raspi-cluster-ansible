@@ -1,11 +1,46 @@
+---
+- name: Find Kubernetes APT source files
+  ansible.builtin.find:
+    paths: /etc/apt/sources.list.d
+    patterns:
+      - "*k8s*.list"
+      - "*k8s*.sources"
+      - "kubernetes.list"
+      - "kubernetes.sources"
+  register: k8s_source_files
+  when: k8s_remove_old_repos | default(false) | bool
 
-- name: Download Google apt gpg file
-  # https://opensource.com/article/22/9/deprecated-linux-apt-key
+- name: Remove stale Kubernetes APT source files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: >-
+    {{
+      k8s_source_files.files
+      | default([])
+      | map(attribute='path')
+      | reject('search', '_' ~ (k8s_minor_version | replace('.', '_')) ~ '_')
+      | reject('search', '/kubernetes\.(list|sources)$')
+      | list
+    }}
+  when: k8s_remove_old_repos | default(false) | bool
+
+
+
+- name: Ensure /etc/apt/keyrings exists
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+- name: Download Kubernetes apt GPG key
   ansible.builtin.get_url:
-    url: https://pkgs.k8s.io/core:/stable:/v1.34/deb/Release.key
+    url: "https://pkgs.k8s.io/core:/stable:/{{ k8s_minor_version }}/deb/Release.key"
     dest: /etc/apt/keyrings/kubernetes-apt-keyring.asc
+    mode: "0644"
 
 - name: Add Kubernetes APT repository
-  apt_repository:
-    repo: deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.asc] https://pkgs.k8s.io/core:/stable:/v1.34/deb/ /
-    # deb http://apt.kubernetes.io/ kubernetes-yakkety main
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.asc] https://pkgs.k8s.io/core:/stable:/{{ k8s_minor_version ) }}/deb/ /"
+    filename: kubernetes
+    state: present
