@@ -1,0 +1,19 @@
+# group_vars/all.yml (or group_vars/rpi_kernel.yml)
+---
+ansible_python_interpreter: /usr/bin/python3
+k8sAdminUser: k8sadmin
+kubeAdmReset: false
+
+rpi_kernel:
+  branch: rpi-6.18.y
+  suffix: "-pg48"
+  # Compute or pin the exact release string once (e.g. 6.18.12-v8-pg48+ or set explicitly after build)
+  release: "6.18.y-pg48"
+  build_dir: /usr/src/linux
+  modules_staging_root: /opt/kernel-modules
+  tftp_root: /tftpboot
+  dtb_name: bcm2711-rpi-4-b.dtb
+  dtb_bak: /root/bcm2711-rpi-4-b.dtb.stock.bak
+kubernetes_version: "1.34.13-1.1"
+helm_version: v3.19.0
+docker_version: "5:29.10.2-1~debian.13~trixie"

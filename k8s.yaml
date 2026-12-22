@@ -1,15 +1,22 @@
 ---
-- hosts: k8s
+- hosts: rpinodes
+  tags: [install]
   vars:
-    ansible_user: ansible
-    k8sAdminUser: k8sadmin
-    ansible_become: yes
   roles:
     - hostname
-- hosts: rpinodes
-  vars:
-    ansible_user: ansible
-    k8sAdminUser: k8sadmin
-    ansible_become: yes
+    - role: pyfan
+      tags: [pyfan]
+    - kernel-install
+- hosts: k8s
   roles:
-    - pyfan
+    - hostname
+    - k8s-dependencies
+
+- hosts: k8smaster
+  roles:
+  - k8s-master
+  - k8s-user
+
+- hosts: k8sworker
+  roles:
+  - k8s-worker

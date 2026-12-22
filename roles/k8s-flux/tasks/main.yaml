@@ -8,7 +8,7 @@
       --owner=Bengreen \
       --repository=home-k8s \
       --branch=main \
-      --path=clusters/kubernetes \
+      --path=clusters/home-k8s \
       --personal
   environment:
     GITHUB_TOKEN: "{{ lookup('env','GITHUB_TOKEN') }}"

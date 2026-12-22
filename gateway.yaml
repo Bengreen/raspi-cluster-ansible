@@ -1,33 +1,41 @@
 ---
-- hosts: gateway
+- name: Configure gateway networking, DNS, and netboot exports
+  hosts: gateway
   vars:
-    ansible_user: ansible
-    ansible_become: yes
-    vlan_interface: eth0
-    vlan_tag: "3"
     nfs_exports:
       - /nfs/client1 *(rw,sync,no_subtree_check,no_root_squash)
       - /tftpboot *(rw,sync,no_subtree_check,no_root_squash)
-    dnshosts:
-      dockerreg: 192.168.2.1
-      weave: 192.168.2.240
-      minio: 192.168.2.240
-      longhorn: 192.168.2.240
-      prometheus: 192.168.2.240
-      grafana: 192.168.2.240
-      kiali: 192.168.2.240
-      pgadmin: 192.168.2.240
   roles:
-    - clusterctrl
-    - pyfan
     - gw-lan
     - dnsmasq
     - router
-    - initrd
-    - dietpiclient
-    - gatewayserver
-    - docker
-    - docker-registry
     # - firmware
     - role: k8s-utils
       tags: k8s
+
+- name: Configure and deploy apps for gateway
+  hosts: gateway
+  vars:
+    nfs_exports:
+      - /nfs/client1 *(rw,sync,no_subtree_check,no_root_squash)
+      - /tftpboot *(rw,sync,no_subtree_check,no_root_squash)
+  roles:
+    - clusterctrl
+    - role: pyfan
+      tags: [pyfan]
+    - gatewayserver
+    - docker
+    - docker-registry
+    - k8s-utils
+    - k8s-user
+
+- name: Build and stage Raspberry Pi kernel
+  hosts: gateway
+  tags: [kernel-build, never]
+  vars:
+    kernel_release: "{{ rpi_kernel.release }}"
+  roles:
+    - role: kernel-build
+    - role: initrd
+      tags: [never]
+

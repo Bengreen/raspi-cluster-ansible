@@ -1,0 +1,17 @@
+---
+- name: Render cmdline_sd.txt for netbooted Pis
+  ansible.builtin.template:
+    src: cmdline_sd.j2
+    dest: /tftpboot/cmdline_sd.txt
+    owner: root
+    group: root
+    mode: "0644"
+    backup: true
+
+- name: Point TFTP config.txt at cmdline_sd.txt
+  ansible.builtin.lineinfile:
+    path: /tftpboot/config.txt
+    regexp: "^cmdline="
+    line: "cmdline=cmdline_sd.txt"
+    insertbefore: BOF
+    backup: true

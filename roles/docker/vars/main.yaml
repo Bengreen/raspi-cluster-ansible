@@ -1,3 +1,2 @@
 ---
 k8sAdminUser: k8sadmin
-docker_version: "5:27.4.1-1~debian.12~bookworm"

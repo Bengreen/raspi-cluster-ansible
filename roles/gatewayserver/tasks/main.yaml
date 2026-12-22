@@ -1,156 +1,158 @@
-
-- name: Set Config
-  set_fact:
-    targetDir: /opt/gateway
+---
+- name: Set gatewayserver config
+  ansible.builtin.set_fact:
+    target_dir: /opt/gateway
     images:
-      - https://dietpi.com/downloads/images/DietPi_RPi-ARMv8-Bookworm.img.xz
+      - https://dietpi.com/downloads/images/DietPi_RPi234-ARMv8-Trixie.img.xz
+      # - https://dietpi.com/downloads/images/DietPi_RPi-ARMv8-Bookworm.img.xz
       # - https://dietpi.com/downloads/images/DietPi_NativePC-UEFI-x86_64-Bookworm_Installer.iso.xz
-    tftpDir: /tftpboot
-- set_fact:
-    mountImageName: "{{ (images[0] | basename).split('.') | first }}"
+    tftp_dir: /tftpboot
 
-- debug:
-    msg: "mountImageName is {{ mountImageName }}"
+- name: Derive mount image name
+  ansible.builtin.set_fact:
+    mount_image_name: "{{ (images[0] | basename).split('.') | first }}"
+    image_archive_name: "{{ images[0] | basename }}"
+    image_raw_name: "{{ (images[0] | basename) | regex_replace('\\.xz$', '') }}"
+
+- name: Show derived image name
+  ansible.builtin.debug:
+    msg: "mount_image_name is {{ mount_image_name }}"
 
 - name: Install rsync
-  apt:
-    name: "{{ packages }}"
+  ansible.builtin.apt:
+    name: rsync
     state: present
-    update_cache: yes
-  vars:
-    packages:
-    - rsync
+    update_cache: true
 
-- name: Update of /tftpboot dir
-  ansible.builtin.debug:
-    msg: tftpbbot dir {{ tftpDir }}
-
-- name: Ensure group "gateway" exists
-  group:
+- name: Ensure group gateway exists
+  ansible.builtin.group:
     name: gateway
     state: present
 
-- name: add user gateway
-  user:
+- name: Ensure user gateway exists
+  ansible.builtin.user:
     name: gateway
     shell: /usr/sbin/nologin
     groups: gateway
+    system: true
 
-- name: Provide gateway with rw access to tftpboot
-  file:
-    path: "{{ tftpDir }}"
+- name: Ensure tftpboot directory exists with gateway group ownership
+  ansible.builtin.file:
+    path: "{{ tftp_dir }}"
     state: directory
     group: gateway
-    mode: '0775'
-  register: tftpbootDir
+    mode: "0775"
 
-- name: images
-  file:
-    path: "{{ targetDir }}/images"
+- name: Ensure images directory exists
+  ansible.builtin.file:
+    path: "{{ target_dir }}/images"
     state: directory
-    mode: '0755'
+    mode: "0755"
 
-- name: download os image
-  get_url:
+- name: Download OS images
+  ansible.builtin.get_url:
     url: "{{ item }}"
-    dest: "{{ targetDir }}/images/{{ item | basename }}"
+    dest: "{{ target_dir }}/images/{{ item | basename }}"
+    mode: "0644"
   loop: "{{ images }}"
 
-- name: unpack images
-  command:
-    chdir: "{{ targetDir }}/images"
-    cmd: "xz    -d -f -k {{ item | basename }}"
-    # cmd: "p7zip -d -f -k {{ item | basename }}"
-    creates: "{{ targetDir }}/images/{{ item | basename }}.img"
+- name: Unpack compressed images
+  ansible.builtin.command:
+    chdir: "{{ target_dir }}/images"
+    cmd: "xz -d -f -k {{ item | basename }}"
+    creates: "{{ target_dir }}/images/{{ (item | basename) | regex_replace('\\.xz$', '') }}"
   loop: "{{ images }}"
 
-- name: Mount point for partition 1
-  file:
-    path: "{{ targetDir }}/images/{{ mountImageName }}"
+- name: Ensure partition 1 mount point exists
+  ansible.builtin.file:
+    path: "{{ target_dir }}/images/{{ mount_image_name }}"
     state: directory
-    mode: '0755'
+    mode: "0755"
 
-- name: unmount parition 1 - clear before start
-  mount:
-    path: "{{ targetDir }}/images/{{ mountImageName }}"
+- name: Unmount partition 1 before loop setup
+  ansible.posix.mount:
+    path: "{{ target_dir }}/images/{{ mount_image_name }}"
     state: absent
 
-# - name: delete losetup
-#   command: losetup -d /dev/loop0
-
-- name: losetup
-  command:
-    cmd: "losetup -P /dev/loop0 {{ targetDir }}/images/{{ mountImageName }}.img"
-    creates: /dev/loop0p1
+- name: Attach image to first available loop device
+  ansible.builtin.command:
+    cmd: "losetup --find --show -P {{ target_dir }}/images/{{ image_raw_name }}"
+  register: loop_dev
+  changed_when: true
 
 - name: Mount partition 1
-  mount:
-    path: "{{ targetDir }}/images/{{ mountImageName }}"
-    src: /dev/loop0p1
+  ansible.posix.mount:
+    path: "{{ target_dir }}/images/{{ mount_image_name }}"
+    src: "{{ loop_dev.stdout | trim }}p1"
     fstype: vfat
     state: mounted
 
-# - name: End the play to debug
-#   meta: end_host
+- name: Sync /boot to tftpboot
+  ansible.builtin.command:
+    cmd: "rsync -a --delete /boot/ {{ tftp_dir }}/"
+  changed_when: true
 
-
-# - name: Synchronize two directories on one remote host.
-#   synchronize:
-#     src: "{{ targetDir }}/images/{{ mountImageName }}/"
-#     dest: "{{ tftpDir }}"
-#     group: false
-#     perms: false
-#   delegate_to: "{{ inventory_hostname }}"
-
-- name: Synchronize two directories on one remote host.
-  synchronize:
-    src: "/boot/"
-    dest: "{{ tftpDir }}"
-    group: false
-    perms: false
-  delegate_to: "{{ inventory_hostname }}"
-
-
-# - name: End the play to debug
-#   meta: end_host
-
-- name: unmount parition 1
-  mount:
-    path: "{{ targetDir }}/images/{{ mountImageName }}"
+- name: Unmount partition 1
+  ansible.posix.mount:
+    path: "{{ target_dir }}/images/{{ mount_image_name }}"
     state: absent
 
-- name: delete losetup
-  command: losetup -d /dev/loop0
+- name: Detach loop device
+  ansible.builtin.command:
+    cmd: "losetup -d {{ loop_dev.stdout | trim }}"
+  changed_when: true
 
-- name: Python venv tools
-  apt:
-    name: "{{ packages }}"
+- name: Install Python venv and packaging tools
+  ansible.builtin.apt:
+    name:
+      - python3-pip
+      - python3-venv
+      - python3-setuptools
     state: present
-    update_cache: yes
-  vars:
-    packages:
-    - python3-pip
-    - python-setuptools # Needed for ansible to switch to python3
-    - virtualenv
+    update_cache: true
 
-- name: Copy Gateway files
-  copy:
+- name: Check if existing venv has pip
+  ansible.builtin.stat:
+    path: "{{ target_dir }}/venv/bin/pip"
+  register: venv_pip
+
+- name: Recreate broken virtualenv missing pip
+  ansible.builtin.file:
+    path: "{{ target_dir }}/venv"
+    state: absent
+  when:
+    - venv_pip.stat.exists | default(false)
+    - not (venv_pip.stat.islnk | default(false) or venv_pip.stat.isreg | default(false))
+
+- name: Ensure Gateway virtualenv exists with pip
+  ansible.builtin.command:
+    cmd: "python3 -m venv --upgrade-deps {{ target_dir }}/venv"
+    creates: "{{ target_dir }}/venv/bin/pip"
+
+- name: Copy Gateway application files
+  ansible.builtin.copy:
     src: python
-    dest: "{{ targetDir }}"
+    dest: "{{ target_dir }}"
   notify: Restart Gateway
 
-- name: Install Gateway app
-  pip:
-    name: "{{ targetDir }}/python"
-    virtualenv: "{{ targetDir }}/venv"
-    virtualenv_python: python3
+- name: Install Gateway app into virtualenv
+  ansible.builtin.pip:
+    name: "{{ target_dir }}/python"
+    virtualenv: "{{ target_dir }}/venv"
+    virtualenv_command: python3 -m venv
 
-- name: Gateway Systemd
-  copy:
+- name: Install Gateway systemd unit
+  ansible.builtin.copy:
     src: systemd/gateway.service
-    dest: /etc/systemd/system/
+    dest: /etc/systemd/system/gateway.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart Gateway
 
-- name: Make sure gateway service is running
-  systemd:
+- name: Enable and start Gateway service
+  ansible.builtin.systemd:
     name: gateway
-    enabled: yes
+    enabled: true
+    state: started
+    daemon_reload: true

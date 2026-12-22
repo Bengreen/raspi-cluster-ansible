@@ -1,9 +1,19 @@
-- name: Download Docker Ubunbtu apt gpg file
-  # https://opensource.com/article/22/9/deprecated-linux-apt-key
+---
+- name: Ensure /etc/apt/keyrings exists
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+- name: Download Docker official apt GPG key
   ansible.builtin.get_url:
-    url: https://download.docker.com/linux/ubuntu/gpg
-    dest: /etc/apt/trusted.gpg.d/docker_ubuntu.asc
+    url: "https://download.docker.com/linux/{{ ansible_distribution | lower }}/gpg"
+    dest: "/etc/apt/keyrings/docker-{{ ansible_distribution | lower }}.asc"
+    mode: "0644"
+    force: true
 
 - name: Add Docker APT repository
-  apt_repository:
-    repo: "deb https://download.docker.com/linux/{{ansible_distribution|lower}} {{ansible_distribution_release}} stable"
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/etc/apt/keyrings/docker-{{ ansible_distribution | lower }}.asc] https://download.docker.com/linux/{{ ansible_distribution | lower }} {{ ansible_distribution_release }} stable"
+    filename: docker
+    state: present

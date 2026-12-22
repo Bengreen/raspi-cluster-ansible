@@ -1,0 +1,190 @@
+---
+- name: Upgrade Kubernetes workers to Debian Trixie
+  hosts: k8sworker
+  serial: 1
+  become: true
+  gather_facts: true
+
+  vars:
+    target_suite: trixie
+    drain_timeout: 300s
+    # Set to true only when you are ready to mutate sources and upgrade
+    perform_upgrade: false
+    # Adjust if your nodes use DEB822 .sources instead of /etc/apt/sources.list
+    apt_sources_file: /etc/apt/sources.list
+    kubeconfig_admin_path: /etc/kubernetes/admin.conf
+    apt_env:
+      DEBIAN_FRONTEND: noninteractive
+      APT_LISTCHANGES_FRONTEND: none
+
+  pre_tasks:
+    - name: Abort if host is not currently Debian Bookworm or Trixie
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "Debian"
+          - ansible_distribution_major_version in ["12", "13"]
+        fail_msg: "Unexpected OS: {{ ansible_distribution }} {{ ansible_distribution_version }}"
+
+    - name: Check available root filesystem space (MB)
+      ansible.builtin.shell:
+        cmd: df -P -m / | awk 'NR > 1 && NF >= 4 { avail = $(NF-2) } END { print avail + 0 }'
+      register: root_free_mb
+      changed_when: false
+
+    - name: Require at least 3 GB free on /
+      ansible.builtin.assert:
+        that:
+          - (root_free_mb.stdout | int) >= 3072
+        fail_msg: "Insufficient space on /: {{ root_free_mb.stdout | default('0') }} MB free (need >= 3072 MB)"
+
+    - name: Check for held APT packages
+      ansible.builtin.command:
+        cmd: apt-mark showhold
+      register: held_pkgs
+      changed_when: false
+
+    - name: Fail if any packages are on hold
+      ansible.builtin.assert:
+        that:
+          - held_pkgs.stdout | trim == ""
+        fail_msg: "Held packages found on {{ inventory_hostname }}: {{ held_pkgs.stdout }}"
+
+  tasks:
+    - name: Skip upgrade tasks when already on Trixie
+      when: ansible_distribution_major_version == "13"
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} is already on Debian Trixie"
+
+    - name: Execute Bookworm to Trixie upgrade
+      when:
+        - ansible_distribution_major_version == "12"
+        - perform_upgrade | bool
+      block:
+
+        - name: Cordon worker from control plane
+          ansible.builtin.command:
+            cmd: "kubectl cordon {{ inventory_hostname }}"
+          delegate_to: "{{ groups['k8smaster'][0] }}"
+          become: true
+          environment:
+            KUBECONFIG: "{{ kubeconfig_admin_path }}"
+
+        - name: Drain worker workloads
+          ansible.builtin.command:
+            cmd: >-
+              kubectl drain {{ inventory_hostname }}
+              --ignore-daemonsets
+              --delete-emptydir-data
+              --timeout={{ drain_timeout }}
+          delegate_to: "{{ groups['k8smaster'][0] }}"
+          become: true
+          environment:
+            KUBECONFIG: "{{ kubeconfig_admin_path }}"
+          register: drain_result
+          failed_when: false
+
+        - name: Warn if drain did not complete cleanly
+          ansible.builtin.debug:
+            msg: "Drain on {{ inventory_hostname }} returned rc={{ drain_result.rc }}; continuing upgrade anyway (check confluent/longhorn PDBs)"
+          when: drain_result.rc != 0
+
+        - name: Back up APT sources before switching to Trixie
+          ansible.builtin.copy:
+            src: "{{ apt_sources_file }}"
+            dest: "/root/apt-sources-bookworm.bak"
+            remote_src: true
+            mode: "0644"
+
+        - name: Rewrite bookworm references to trixie in sources.list
+          ansible.builtin.replace:
+            path: "{{ apt_sources_file }}"
+            regexp: '\bbookworm\b'
+            replace: "{{ target_suite }}"
+          check_mode: false
+
+        - name: Update APT cache for Trixie
+          ansible.builtin.apt:
+            update_cache: true
+            cache_valid_time: 0
+          environment: "{{ apt_env }}"
+
+        - name: Pre-download Trixie upgrade packages
+          ansible.builtin.command:
+            cmd: apt-get -y --download-only upgrade --without-new-pkgs
+          environment: "{{ apt_env }}"
+          changed_when: false
+
+        - name: Stage 1 - minimal upgrade without new packages
+          ansible.builtin.command:
+            cmd: >-
+              apt-get -y
+              -o Dpkg::Options::="--force-confdef"
+              -o Dpkg::Options::="--force-confold"
+              upgrade --without-new-pkgs
+          environment: "{{ apt_env }}"
+
+        - name: Stage 2 - full release upgrade to Trixie
+          ansible.builtin.command:
+            cmd: >-
+              apt-get -y
+              -o Dpkg::Options::="--force-confdef"
+              -o Dpkg::Options::="--force-confold"
+              full-upgrade
+          environment: "{{ apt_env }}"
+
+        - name: Reboot worker into Trixie kernel and userspace
+          ansible.builtin.reboot:
+            reboot_timeout: 600
+            msg: "Rebooting {{ inventory_hostname }} after Trixie upgrade"
+
+        - name: Wait for kubelet to report Ready
+          ansible.builtin.command:
+            cmd: "kubectl wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=300s"
+          delegate_to: "{{ groups['k8smaster'][0] }}"
+          become: true
+          environment:
+            KUBECONFIG: "{{ kubeconfig_admin_path }}"
+          register: node_ready
+          retries: 10
+          delay: 15
+          until: node_ready.rc == 0
+
+        - name: Uncordon worker
+          ansible.builtin.command:
+            cmd: "kubectl uncordon {{ inventory_hostname }}"
+          delegate_to: "{{ groups['k8smaster'][0] }}"
+          become: true
+          environment:
+            KUBECONFIG: "{{ kubeconfig_admin_path }}"
+
+      rescue:
+        - name: Uncordon worker on failure so manual recovery is visible
+          ansible.builtin.command:
+            cmd: "kubectl uncordon {{ inventory_hostname }}"
+          delegate_to: "{{ groups['k8smaster'][0] }}"
+          become: true
+          environment:
+            KUBECONFIG: "{{ kubeconfig_admin_path }}"
+          failed_when: false
+
+        - name: Fail play after rescue cleanup
+          ansible.builtin.fail:
+            msg: "Upgrade failed on {{ inventory_hostname }}; check journalctl and /root/apt-sources-bookworm.bak"
+
+  post_tasks:
+    - name: Re-gather facts after upgrade
+      ansible.builtin.setup:
+
+    - name: Check for failed systemd units
+      ansible.builtin.command:
+        cmd: systemctl --failed --no-legend
+      register: failed_units
+      changed_when: false
+      failed_when: false
+
+    - name: Report post-upgrade status
+      ansible.builtin.debug:
+        msg:
+          - "Host: {{ inventory_hostname }} -> {{ ansible_distribution }} {{ ansible_distribution_version }}"
+          - "Python3: {{ ansible_facts['python']['executable'] | default('/usr/bin/python3') }}"
+          - "Failed units: {{ failed_units.stdout_lines | default([]) }}"

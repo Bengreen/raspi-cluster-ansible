@@ -2,8 +2,12 @@
 
 all:
   hosts:
+    gateway:
+      ansible_host: 192.168.1.100
+      ansible_user: ansible
+      ansible_become: true
     netman:
-      ip: 192.168.1.1
+      ansible_host: 192.168.1.1
       static_addr:
         - name: DESKTOP-TSHUGCF
           ip: 192.168.1.73
@@ -26,55 +30,54 @@ all:
           names:
           - sheppie
     dadspi:
-      ip: 192.168.1.32
+      ansible_host: 192.168.1.32
     samspi:
-      ip: 192.168.1.91
+      ansible_host: 192.168.1.91
     jaws:
       # netgear Managed switch for k8s network
-      ip: 192.168.1.122
+      ansible_host: 192.168.1.122
       mac: 38:94:ed:1a:63:f2
   children:
     k8s:
       vars:
         ansible_user: ansible
-        ansible_become: yes
-        kubernetes_version: "1.34.3-1.1"
+        ansible_become: true
       hosts:
         k8s100.k8s:
           # ARM
           ip: 192.168.2.100
           mac: dc:a6:32:55:76:33
-          serial: 054f967f
+          rpi_serial: 054f967f
         k8s101.k8s:
           # ARM
           ip: 192.168.2.101
           mac: dc:a6:32:b8:8b:c2
-          serial: 614aa1e0
+          rpi_serial: 614aa1e0
         k8s102.k8s:
           # ARM
           ip: 192.168.2.102
           mac: dc:a6:32:48:4c:eb
-          serial: 6d646ef9
+          rpi_serial: 6d646ef9
         k8s103.k8s:
           # ARM
           ip: 192.168.2.103
           mac: e4:5f:01:c3:04:44
-          serial: 6910acfb
+          rpi_serial: 6910acfb
         k8s104.k8s:
           # x86
           ip: 192.168.2.104
           mac: 00:23:24:ab:8f:94
         k8s105.k8s:
           # x86
-          ip: 192.168.2.105
-          mac: 00:23:24:ad:d4:b4
+          ip: 192.168.2.205
+          mac: 6c:4b:90:69:f2:42
         k8s106.k8s:
           # x86
           ip: 192.168.2.106
           mac: 98:fa:9b:8a:06:4f
         k8s107.k8s:
           # x86
-          ip: 192.168.2.107
+          ip: 192.168.2.207
           mac: e8:6a:64:fe:17:56
       children:
         rpinodes:
@@ -95,9 +98,10 @@ all:
             k8s105.k8s:
             k8s106.k8s:
             k8s107.k8s:
-    gateway:
+    gateway_nodes:
       vars:
-        kubernetes_version: "1.34.3-1.1"
+        vlan_interface: eth0
+        vlan_tag: "3"
+        dnshosts: {}
       hosts:
-        192.168.1.100:
-          hostname: gateway
+        gateway: null

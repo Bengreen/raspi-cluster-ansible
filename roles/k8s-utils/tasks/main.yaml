@@ -6,12 +6,10 @@
 
 - name: Install kubectl
   apt:
-    name: "{{ packages }}"
+    name:
+      - kubectl={{ kubernetes_version }}
     update_cache: yes
     state: present
-  vars:
-    packages:
-    - kubectl={{ kubernetes_version }}
 
 - name: Helm Dirs
   file:
@@ -21,7 +19,7 @@
 
 - name: Install Helm
   unarchive:
-    src: https://get.helm.sh/helm-v3.19.0-linux-arm.tar.gz
+    src: https://get.helm.sh/helm-{{ helm_version }}-linux-arm.tar.gz
     dest: /opt/helm/
     remote_src: yes
     creates: /opt/helm/linux-arm/helm
@@ -35,3 +33,5 @@
 - name: Flux CLI
   shell: >-
     curl -s https://fluxcd.io/install.sh | bash
+  args:
+    creates: /usr/local/bin/flux

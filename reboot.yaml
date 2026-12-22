@@ -2,8 +2,5 @@
 - hosts:
 #    - gateway
     - k8s
-  vars:
-    ansible_user: ansible
-    ansible_become: yes
   roles:
     - reboot

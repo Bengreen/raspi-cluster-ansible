@@ -1,154 +1,232 @@
-# https://www.raspberrypi.com/documentation/computers/linux_kernel.html
 ---
-- name: Add the kernel config module
-  community.general.modprobe:
-    name: configs
-    state: present
+  - name: Load configs module for /proc/config.gz (best-effort)
+    community.general.modprobe:
+      name: configs
+      state: present
+    failed_when: false
 
-# # Extract the kernel config using zcat
-# - name: Extract the kernel config
-#   shell: zcat /proc/config.gz > /boot/config-custom
-#   args:
-#     creates: /boot/config-custom
+  - name: Ensure /root/apt-disabled exists
+    ansible.builtin.file:
+      path: /root/apt-disabled
+      state: directory
+      mode: "0700"
+    become: true
 
+  - name: Find stale Kubernetes apt source files
+    ansible.builtin.find:
+      paths: /etc/apt/sources.list.d
+      patterns:
+        - "*1?28*"
+        - "*v1_28*"
+        - "*1?31*"
+        - "*v1_31*"
+    register: stale_k8s_repos
+    become: true
 
-# create directory /usr/src/linux
-- name: Create {{ BUILD_DIR }}
-  file:
-    path: "{{ BUILD_DIR }}"
-    state: directory
-
-# git clone the kernel source to /usr/src/linux
-- name: Clone the kernel source
-  git:
-    repo: https://github.com/raspberrypi/linux
-    dest: "{{ BUILD_DIR }}"
-    version: rpi-6.12.y
-    depth: 1
-    update: false
-
-- name: Install build packages
-  apt:
-    name: "{{ packages }}"
-    state: present
-    update_cache: yes
-  vars:
-    packages:
-      - bc
-      - bison
-      - flex
-      - libssl-dev
-      - make
-
-# make the kernel
-- name: Get config for the kernel
-  command: make bcm2711_defconfig
-  args:
-    chdir: "{{ BUILD_DIR }}"
-    creates: "{{ BUILD_DIR }}/.config"
-  environment:
-    KERNEL: kernel8
-
-# edit the kernel config to enable the required options
-- name: Unset CONFIG_ARM64_VA_BITS_39
-  lineinfile:
-    path: "{{ BUILD_DIR }}/.config"
-    regexp: '^CONFIG_ARM64_VA_BITS_39'
-    line: "# CONFIG_ARM64_VA_BITS_39 is not set"
-
-- name: Set CONFIG_ARM64_VA_BITS_48
-  lineinfile:
-    path: "{{ BUILD_DIR }}/.config"
-    regexp: '^CONFIG_ARM64_VA_BITS_48='
-    line: CONFIG_ARM64_VA_BITS_48=y
-
-- name: Set CONFIG_ARM64_VA_BITS
-  lineinfile:
-    path: "{{ BUILD_DIR }}/.config"
-    regexp: '^CONFIG_ARM64_VA_BITS='
-    line: CONFIG_ARM64_VA_BITS=48
-
-- name: Set CONFIG_PGTABLE_LEVELS
-  lineinfile:
-    path: "{{ BUILD_DIR }}/.config"
-    regexp: '^CONFIG_PGTABLE_LEVELS='
-    line: CONFIG_PGTABLE_LEVELS=4
-
-- name: Set CONFIG_ARCH_MMAP_RND_BITS_MAX
-  lineinfile:
-    path: "{{ BUILD_DIR }}/.config"
-    regexp: '^CONFIG_ARCH_MMAP_RND_BITS_MAX='
-    line: CONFIG_ARCH_MMAP_RND_BITS_MAX=33
+  - name: Move stale Kubernetes apt source files aside
+    ansible.builtin.command:
+      cmd: "mv {{ item.path | quote }} /root/apt-disabled/"
+    loop: "{{ stale_k8s_repos.files }}"
+    changed_when: true
+    become: true
 
 
-- name: Set CONFIG_LOCALVERSION
-  lineinfile:
-    path: "{{ BUILD_DIR }}/.config"
-    regexp: '^CONFIG_LOCALVERSION'
-    line: CONFIG_LOCALVERSION="{{ KERNEL_suffix }}"
+  - name: Install build and DTB tools
+    ansible.builtin.apt:
+      name:
+        - bc
+        - bison
+        - flex
+        - libssl-dev
+        - make
+        - device-tree-compiler
+      state: present
+      update_cache: true
 
-- name: make the kernel
-  command: make -j6 Image.gz modules dtbs
-  args:
-    chdir: "{{ BUILD_DIR }}"
-  environment:
-    KERNEL: kernel8
+  - name: Ensure build, boot, and module staging directories exist
+    ansible.builtin.file:
+      path: "{{ item }}"
+      state: directory
+      mode: "0755"
+    loop:
+      - "{{ build_dir }}"
+      - "{{ boot_dir }}/firmware/overlays"
+      - "{{ modules_dir }}"
+      - /tftpboot
+
+  - name: Clone Raspberry Pi kernel source
+    ansible.builtin.git:
+      repo: https://github.com/raspberrypi/linux
+      dest: "{{ build_dir }}"
+      version: "{{ kernel_branch }}"
+      depth: 1
+      update: false
+
+  - name: Generate base bcm2711_defconfig
+    ansible.builtin.command:
+      cmd: make bcm2711_defconfig
+      chdir: "{{ build_dir }}"
+      creates: "{{ build_dir }}/.config"
+    environment:
+      ARCH: arm64
+      KERNEL: kernel8
+
+  - name: Configure 48-bit VA space and LOCALVERSION in .config
+    ansible.builtin.lineinfile:
+      path: "{{ build_dir }}/.config"
+      regexp: "{{ item.regexp }}"
+      line: "{{ item.line }}"
+    loop:
+      - { regexp: '^#? ?CONFIG_ARM64_VA_BITS_39\b', line: '# CONFIG_ARM64_VA_BITS_39 is not set' }
+      - { regexp: '^#? ?CONFIG_ARM64_VA_BITS_48\b', line: 'CONFIG_ARM64_VA_BITS_48=y' }
+      - { regexp: '^#? ?CONFIG_ARM64_VA_BITS=', line: 'CONFIG_ARM64_VA_BITS=48' }
+      - { regexp: '^#? ?CONFIG_PGTABLE_LEVELS=', line: 'CONFIG_PGTABLE_LEVELS=4' }
+      - { regexp: '^#? ?CONFIG_ARCH_MMAP_RND_BITS_MAX=', line: 'CONFIG_ARCH_MMAP_RND_BITS_MAX=33' }
+      - { regexp: '^#? ?CONFIG_LOCALVERSION=', line: 'CONFIG_LOCALVERSION="{{ kernel_suffix }}"' }
+    register: kconfig_edited
+
+  - name: Reconcile Kconfig dependencies with olddefconfig
+    ansible.builtin.command:
+      cmd: make olddefconfig
+      chdir: "{{ build_dir }}"
+    environment:
+      ARCH: arm64
+      KERNEL: kernel8
+    when: kconfig_edited.changed
+
+  - name: Read exact kernelrelease from build tree
+    ansible.builtin.command:
+      cmd: make -s kernelrelease
+      chdir: "{{ build_dir }}"
+    environment:
+      ARCH: arm64
+      KERNEL: kernel8
+    register: kernel_release_cmd
+    changed_when: false
+
+  - name: Set kernel_release fact
+    ansible.builtin.set_fact:
+      kernel_release: "{{ kernel_release_cmd.stdout | trim }}"
+
+  - name: Build kernel Image.gz, modules, and DTBs
+    ansible.builtin.command:
+      cmd: make -j6 Image.gz modules dtbs
+      chdir: "{{ build_dir }}"
+    environment:
+      ARCH: arm64
+      KERNEL: kernel8
+    register: kernel_build
+    changed_when: kconfig_edited.changed or (kernel_build.rc == 0)
+
+  - name: Install modules for exact built kernelrelease
+    ansible.builtin.command:
+      cmd: "make -j6 modules_install INSTALL_MOD_PATH={{ modules_dir }}"
+      chdir: "{{ build_dir }}"
+      creates: "{{ modules_dir }}/lib/modules/{{ kernel_release }}"
+    environment:
+      ARCH: arm64
+      KERNEL: kernel8
+
+  - name: Copy built kernel image
+    ansible.builtin.copy:
+      src: "{{ build_dir }}/arch/arm64/boot/Image.gz"
+      dest: "{{ boot_dir }}/kernel{{ kernel_suffix }}.img"
+      remote_src: true
+      mode: "0644"
+
+  - name: Find Broadcom DTBs on target host
+    ansible.builtin.find:
+      paths: "{{ build_dir }}/arch/arm64/boot/dts/broadcom"
+      patterns: "*.dtb"
+    register: broadcom_dtbs
+
+  - name: Copy Broadcom DTBs to /boot/firmware
+    ansible.builtin.copy:
+      src: "{{ item.path }}"
+      dest: "{{ boot_dir }}/firmware/{{ item.path | basename }}"
+      remote_src: true
+      mode: "0644"
+    loop: "{{ broadcom_dtbs.files }}"
+
+  - name: Find overlays and README on target host
+    ansible.builtin.find:
+      paths: "{{ build_dir }}/arch/arm64/boot/dts/overlays"
+      patterns: ["*.dtbo", "*.dtb", "README"]
+    register: overlay_files
+
+  - name: Copy overlays to /boot/firmware/overlays
+    ansible.builtin.copy:
+      src: "{{ item.path }}"
+      dest: "{{ boot_dir }}/firmware/overlays/{{ item.path | basename }}"
+      remote_src: true
+      mode: "0644"
+    loop: "{{ overlay_files.files }}"
+
+  - name: Archive staged modules
+    community.general.archive:
+      path: "{{ modules_dir }}/lib"
+      dest: "{{ modules_dir }}/modules-{{ kernel_release }}.tgz"
+
+  - name: Render config.txt and cmdline_sd.txt
+    ansible.builtin.template:
+      src: "{{ item.src }}"
+      dest: "{{ item.dest }}"
+      owner: root
+      group: root
+      mode: "0644"
+    loop:
+      - { src: config.j2, dest: "{{ boot_dir }}/config.txt" }
+      - { src: cmdline_sd.j2, dest: "{{ boot_dir }}/cmdline_sd.txt" }
+
+  - name: Check if target DTB contains cgroup_disable=memory
+    ansible.builtin.command:
+      cmd: "grep -q 'cgroup_disable=memory' {{ dtb_target }}"
+    register: dtb_has_cgroup_disable
+    failed_when: false
+    changed_when: false
+
+  - name: Back up DTB before patching
+    ansible.builtin.copy:
+      src: "{{ dtb_target }}"
+      dest: "{{ dtb_bak }}"
+      remote_src: true
+      mode: "0644"
+      force: false
+    when: dtb_has_cgroup_disable.rc == 0
+
+  - name: Strip cgroup_disable=memory from DTB
+    ansible.builtin.shell: |
+      set -euo pipefail
+      tmp_dts="$(mktemp /tmp/bcm2711.XXXXXX.dts)"
+      tmp_dtb="$(mktemp /tmp/bcm2711.XXXXXX.dtb)"
+      trap 'rm -f "$tmp_dts" "$tmp_dtb"' EXIT
+      dtc -I dtb -O dts -o "$tmp_dts" "{{ dtb_target }}"
+      sed -i -E 's/cgroup_disable=memory[[:space:]]*//g' "$tmp_dts"
+      dtc -I dts -O dtb -o "$tmp_dtb" "$tmp_dts"
+      install -m 0644 "$tmp_dtb" "{{ dtb_target }}"
+    args:
+      executable: /bin/bash
+    when: dtb_has_cgroup_disable.rc == 0
+    register: dtb_patched_cmd
+
+  - name: Deploy APT hook to keep cgroup_disable=memory stripped and mirror /tftpboot
+    ansible.builtin.copy:
+      dest: /etc/apt/apt.conf.d/99-dietpi-dtb-cgroup-memory
+      mode: "0644"
+      content: |
+        DPkg::Post-Invoke {
+          "if [ -f {{ dtb_target }} ] && command -v dtc >/dev/null 2>&1 && grep -q 'cgroup_disable=memory' {{ dtb_target }}; then cp -n {{ dtb_target }} {{ dtb_bak }} 2>/dev/null || true; dts=$(mktemp /tmp/dtb.XXXXXX.dts); dtb=$(mktemp /tmp/dtb.XXXXXX.dtb); dtc -I dtb -O dts -o \"$dts\" {{ dtb_target }} && sed -i -E 's/cgroup_disable=memory[[:space:]]*//g' \"$dts\" && dtc -I dts -O dtb -o \"$dtb\" \"$dts\" && install -m 0644 \"$dtb\" {{ dtb_target }} && [ -d /tftpboot ] && install -m 0644 \"$dtb\" {{ tftp_dtb }}; rm -f \"$dts\" \"$dtb\"; fi";
+        };
+
+  - name: Mirror DTB to /tftpboot
+    ansible.builtin.copy:
+      src: "{{ dtb_target }}"
+      dest: "{{ tftp_dtb }}"
+      remote_src: true
+      mode: "0644"
+    when: (dtb_has_cgroup_disable.rc == 0) or (dtb_patched_cmd is changed)
 
 
-
-# create directory /usr/src/linux
-- name: Create dirs
-  file:
-    path: "{{ item }}"
-    state: directory
-  loop:
-    - "{{ BOOT_DIR }}"
-    - "{{ MODULES_DIR }}"
-
-- name: Copy kernel
-  copy:
-    src: "{{ BUILD_DIR }}/arch/arm64/boot/Image.gz"
-    dest: "{{ BOOT_DIR }}/kernel{{ KERNEL_suffix }}"
-
-- name: Copy dtb files to boot
-  copy:
-    src: "{{ item }}"
-    dest: "{{ BOOT_DIR }}/firmware/"
-  with_fileglob:
-    - "{{ BUILD_DIR }}/arch/arm64/boot/dts/broadcom/*.dtb"
-
-- name: Copy dtb* files to overlays
-  copy:
-    src: "{{ item }}"
-    dest: /{{ BOOT_DIR }}/firmware/overlays/
-  with_fileglob:
-    - "{{ BUILD_DIR }}/arch/arm64/boot/dts/overlays/*.dtb*"
-    - "{{ BUILD_DIR }}/arch/arm64/boot/dts/overlays/README"
-      # sudo cp arch/arm64/boot/dts/overlays/*.dtb* /boot/firmware/overlays/
-
-- name: make and install the modules
-  command: make -j6 modules_install INSTALL_MOD_PATH={{ MODULES_DIR }}
-  args:
-    chdir: "{{ BUILD_DIR }}"
-    creates: "{{ MODULES_DIR }}/lib/modules/6.1.93-v8-pg48+"
-
-- name: Compress MODULES_DIR/lib to tgz
-  community.general.archive:
-    path: /{{ MODULES_DIR }}/lib
-    dest: /{{ MODULES_DIR }}/modules{{ KERNEL_suffix }}.tgz
-
-- name: config.txt sd
-  template:
-    src: config.j2
-    dest: /{{ BOOT_DIR }}/config.txt
-    owner: root
-    group: root
-    mode: 0644
-
-- name: cmdline_sd
-  template:
-    src: cmdline_sd.j2
-    dest: /{{ BOOT_DIR }}/cmdline_sd.txt
-    owner: root
-    group: root
-    mode: 0644
+  - name: Configure TFTP cmdline_sd.txt when enabled
+    ansible.builtin.import_tasks: netboot_cmdline.yaml
+    when: kernel_manage_tftp_cmdline | default(false) | bool

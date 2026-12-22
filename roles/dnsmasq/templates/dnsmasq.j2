@@ -1,22 +1,32 @@
 interface={{ vlan_interface }}.{{ vlan_tag }}
+bind-interfaces
+dhcp-authoritative
+
 dhcp-range=192.168.2.100,192.168.2.199,1h
+dhcp-option=option:router,{{ k8s_gateway_ip | default('192.168.2.1') }}
+
 log-dhcp
 enable-tftp
+tftp-root=/tftpboot
+
 expand-hosts
-local=/k8s/
 domain-needed
 domain=k8s
-tftp-root=/tftpboot
+local=/k8s/
+
 pxe-service=0,"Raspberry Pi Boot"
-{% for host in groups['k8s'] %}
-dhcp-host={{ hostvars[host].mac }},{{ hostvars[host].ip }}
+
+{% for host in groups.get('k8s', []) %}
+{% set h = hostvars[host] %}
+{% set host_ip = h.dhcp_ip | default(h.ip | default(h.ansible_host | default(''))) %}
+{% if h.mac is defined and host_ip %}
+dhcp-host={{ h.mac }},{{ host_ip }},{{ host.split('.')[0] }}
+{% endif %}
 {% endfor %}
 
-
 dhcp-userclass=set:ENH,iPXE
-
 # if request comes from dumb firmware, send them iPXE (via TFTP)
-#dhcp-boot=tag:!ENH,undionly.kpxe,192.168.2.1
+#dhcp-boot=tag:!ENH,undionly.kpxe,{{ tftp_server_ip | default('192.168.2.1') }}
 
 # if request comes from iPXE, direct it to boot from boot1.txt
-dhcp-boot=tag:ENH,http://192.168.2.1/boot1.txt
+dhcp-boot=tag:ENH,http://{{ tftp_server_ip | default('192.168.2.1') }}/boot1.txt

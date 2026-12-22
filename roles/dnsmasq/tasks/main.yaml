@@ -20,17 +20,20 @@
     dest: "/etc/dnsmasq.d/{{ vlan_interface }}.{{ vlan_tag }}"
     owner: root
     group: root
-    mode: 0644
+    mode: "0644"
+    validate: "dnsmasq --test -C %s"
   notify: reload dnsmasq
 
-- name: local dnsmasq file
+- name: local dnsmasq file (eth0)
   template:
     src: eth0.dnsmasq.j2
     dest: "/etc/dnsmasq.d/eth0"
     owner: root
     group: root
-    mode: 0644
+    mode: "0644"
+    validate: "dnsmasq --test -C %s"
   notify: reload dnsmasq
+
 
 - name: local dnsmasq file
   template:
@@ -42,12 +45,15 @@
   notify: reload dnsmasq
 
 - name: Add IP address of custom addresses to hosts
-  lineinfile:
-    dest: /etc/hosts
-    regexp: '.*{{ item }}$'
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: '^\S+\s+{{ item.key }}\.k8s\b'
     line: "{{ item.value }} {{ item.key }}.k8s {{ item.key }}"
     state: present
-  with_items: "{{ dnshosts | dict2items }}"
+  loop: "{{ dnshosts | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+
 
 - name: Ensure dnsmasq is running
   service:

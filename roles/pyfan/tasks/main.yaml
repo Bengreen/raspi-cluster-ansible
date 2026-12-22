@@ -10,16 +10,13 @@
 
 - name: Python venv tools
   apt:
-    name: "{{ packages }}"
+    name:
+      - python3-pip
+      - python3-dev
+      - python3-venv
+      - build-essential
     state: present
     update_cache: yes
-  vars:
-    packages:
-    - python3-pip
-    - python3-dev
-    # - python-setuptools # Needed for ansible to switch to python3
-    - virtualenv
-    - build-essential # needed to perform gcc builds or aarch64
 
 - name: Copy Pyfan files
   copy:
@@ -27,18 +24,38 @@
     dest: "{{ targetDir }}"
   notify: Restart PyFan
 
+- name: Verify venv pip works
+  command: "{{ targetDir }}/venv/bin/python -m pip --version"
+  register: venv_pip_check
+  changed_when: false
+  failed_when: false
+
+- name: Remove broken pyfan virtualenv
+  file:
+    path: "{{ targetDir }}/venv"
+    state: absent
+  when: venv_pip_check.rc != 0
+
+- name: Create pyfan virtualenv
+  command: python3 -m venv "{{ targetDir }}/venv"
+  args:
+    creates: "{{ targetDir }}/venv/bin/activate"
+
 - name: Install PyFan app
   pip:
     name: "{{ targetDir }}/pyfan"
     virtualenv: "{{ targetDir }}/venv"
-    virtualenv_python: python3.11
+    extra_args: "--force-reinstall"
 
 - name: PyFan Systemd
   copy:
     src: pyfan/systemd/pyfan.service
     dest: /etc/systemd/system/
+  notify: Reload and Restart PyFan
 
-- name: Make sure pyfan service is running
+- name: Enable and start pyfan service
   systemd:
     name: pyfan
     enabled: yes
+    state: started
+    daemon_reload: yes
