@@ -1,308 +1,80 @@
 ---
-- name: "Phase 1 - Upgrade kubeadm and control plane to next minor"
-  hosts: k8smaster
+- name: "Backup etcd snapshot and /etc off-node to gateway"
+  hosts: "{{ target_hosts | default('k8smaster') }}"
   become: true
-  serial: 1
+  serial: 2
   vars:
-    perform_upgrade: false
-    kubeconfig_path: /etc/kubernetes/admin.conf
-    kubectl_delegate_host: gateway
-    k8s_keyring_path: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
-    k8s_repo_name: kubernetes
-
-  pre_tasks:
-    - name: Confirm off-node backup exists for today
-      ansible.builtin.stat:
-        path: "/srv/backups/k8s/{{ inventory_hostname }}/{{ ansible_date_time.date }}/etcd-snapshot.db"
-      delegate_to: "{{ kubectl_delegate_host }}"
-      register: backup_check
-      failed_when: not backup_check.stat.exists
-
-    - name: Detect currently installed kubeadm minor version
-      ansible.builtin.shell: |
-        set -euo pipefail
-        dpkg-query -W -f='${Version}\n' kubeadm | cut -d. -f1,2
-      args:
-        executable: /bin/bash
-      register: current_k8s_minor
-      changed_when: false
-
-    - name: Compute next minor version (current + 1)
-      ansible.builtin.set_fact:
-        k8s_target_minor: >-
-          {{ (current_k8s_minor.stdout | trim).split('.')[0] }}.{{ ((current_k8s_minor.stdout | trim).split('.')[1] | int) + 1 }}
-
-    - name: Point Kubernetes APT repo to target minor version
-      ansible.builtin.deb822_repository:
-        name: "{{ k8s_repo_name }}"
-        types: deb
-        uris: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_target_minor }}/deb/"
-        suites: /
-        signed_by: "{{ k8s_keyring_path }}"
-        state: present
-      register: k8s_repo_updated
-      when: perform_upgrade | bool
-
-    - name: Refresh APT cache after repo switch
-      ansible.builtin.apt:
-        update_cache: true
-      when:
-        - perform_upgrade | bool
-        - k8s_repo_updated.changed | default(false)
-
-    - name: Resolve latest available kubeadm patch for target minor
-      ansible.builtin.shell: |
-        set -euo pipefail
-        apt-cache madison kubeadm \
-          | awk -v minor="{{ k8s_target_minor }}" '$3 ~ ("^" minor "\\.[0-9]+-") {print $3}' \
-          | sort -V \
-          | tail -n 1
-      args:
-        executable: /bin/bash
-      register: resolved_kubeadm_pkg
-      changed_when: false
-      when: perform_upgrade | bool
-
-    - name: Set resolved control-plane version facts
-      ansible.builtin.set_fact:
-        target_pkg_version: "{{ resolved_kubeadm_pkg.stdout | trim }}"
-        target_kubeadm_version: "{{ (resolved_kubeadm_pkg.stdout | trim).split('-')[0] }}"
-      when: perform_upgrade | bool
-
-    - name: Fail if no candidate package exists for target minor
-      ansible.builtin.assert:
-        that:
-          - target_pkg_version | length > 0
-          - target_kubeadm_version is match('^[0-9]+\.[0-9]+\.[0-9]+$')
-        fail_msg: "No kubeadm candidate found for minor {{ k8s_target_minor }} on {{ inventory_hostname }}"
-      when: perform_upgrade | bool
-
-    - name: Show dry-run summary (no changes made)
-      ansible.builtin.debug:
-        msg: >-
-          Dry run on {{ inventory_hostname }}: current minor {{ current_k8s_minor.stdout | trim }} ->
-          would switch repo to v{{ k8s_target_minor }} and upgrade control plane.
-          Re-run with -e perform_upgrade=true to execute.
-      when: not (perform_upgrade | bool)
+    backup_delegate_host: gateway
+    backup_root: /srv/backups/k8s
+    backup_date: "{{ ansible_date_time.date | default(lookup('pipe', 'date -u +%F')) }}"
+    retention_days: 14
+    exclude_patterns:
+      - "--exclude=/etc/letsencrypt/archive"
+      - "--exclude=/etc/ssl/private/*.key"
 
   tasks:
-    - name: Execute control-plane upgrade tasks
-      when: perform_upgrade | bool
-      block:
-        - name: Unhold kubeadm package
-          ansible.builtin.dpkg_selections:
-            name: kubeadm
-            selection: install
+    - name: Ensure off-node backup directory exists for host and date
+      ansible.builtin.file:
+        path: "{{ backup_root }}/{{ inventory_hostname }}/{{ backup_date }}"
+        state: directory
+        mode: "0700"
+      delegate_to: "{{ backup_delegate_host }}"
 
-        - name: Install target kubeadm version
-          ansible.builtin.apt:
-            name: "kubeadm={{ target_pkg_version }}"
-            state: present
-
-        - name: Hold kubeadm package
-          ansible.builtin.dpkg_selections:
-            name: kubeadm
-            selection: hold
-
-        - name: Plan kubeadm upgrade
-          ansible.builtin.command:
-            cmd: "kubeadm upgrade plan v{{ target_kubeadm_version }}"
-          changed_when: false
-
-        - name: Apply kubeadm control-plane upgrade
-          ansible.builtin.command:
-            cmd: "kubeadm upgrade apply v{{ target_kubeadm_version }} --yes"
-
-        - name: Unhold kubelet and kubectl on control plane
-          ansible.builtin.dpkg_selections:
-            name: "{{ item }}"
-            selection: install
-          loop:
-            - kubelet
-            - kubectl
-
-        - name: Upgrade kubelet and kubectl to matching resolved version
-          ansible.builtin.apt:
-            name:
-              - "kubelet={{ target_pkg_version }}"
-              - "kubectl={{ target_pkg_version }}"
-            state: present
-
-        - name: Hold kubelet and kubectl on control plane
-          ansible.builtin.dpkg_selections:
-            name: "{{ item }}"
-            selection: hold
-          loop:
-            - kubelet
-            - kubectl
-
-        - name: Reload systemd and restart kubelet
-          ansible.builtin.systemd:
-            name: kubelet
-            state: restarted
-            daemon_reload: true
-
-        - name: Wait for control plane node Ready
-          ansible.builtin.command:
-            cmd: "kubectl --kubeconfig={{ kubeconfig_path }} wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=180s"
-          changed_when: false
-
-- name: "Phase 2 - Rolling serial: 1 upgrade of worker nodes to next minor"
-  hosts: k8sworker
-  become: true
-  serial: 1
-  vars:
-    perform_upgrade: false
-    kubeconfig_path: /etc/kubernetes/admin.conf
-    kubectl_host: k8smaster
-    k8s_keyring_path: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
-    k8s_repo_name: kubernetes
-    drain_timeout: 300s
-    drain_grace_period: 60
-
-  pre_tasks:
-    - name: Inherit target minor from control plane (or compute current + 1)
-      ansible.builtin.set_fact:
-        k8s_target_minor: >-
-          {{ hostvars[kubectl_host]['k8s_target_minor'] | default('') }}
-
-    - name: Detect currently installed kubeadm minor version on worker
+    - name: Detect compression tool on node
       ansible.builtin.shell: |
         set -euo pipefail
-        dpkg-query -W -f='${Version}\n' kubeadm | cut -d. -f1,2
+        if command -v zstd >/dev/null 2>&1; then
+          echo "zstd|tar.zst"
+        else
+          echo "gzip|tar.gz"
+        fi
       args:
         executable: /bin/bash
-      register: current_worker_minor
+      register: etc_compressor
       changed_when: false
 
-    - name: Compute next minor version on worker if not inherited
+    - name: Set archive facts for node
       ansible.builtin.set_fact:
-        k8s_target_minor: >-
-          {{ (current_worker_minor.stdout | trim).split('.')[0] }}.{{ ((current_worker_minor.stdout | trim).split('.')[1] | int) + 1 }}
-      when: k8s_target_minor | length == 0
+        etc_comp_cmd: "{{ (etc_compressor.stdout | trim).split('|')[0] }}"
+        etc_archive_ext: "{{ (etc_compressor.stdout | trim).split('|')[1] }}"
+        remote_tmp_archive: "/tmp/etc-{{ inventory_hostname }}-{{ backup_date }}.{{ (etc_compressor.stdout | trim).split('|')[1] }}"
 
-    - name: Verify control plane already reached target minor
-      ansible.builtin.command:
-        cmd: "kubectl --kubeconfig={{ kubeconfig_path }} get node {{ kubectl_host }} -o jsonpath='{.status.nodeInfo.kubeletVersion}'"
-      delegate_to: "{{ kubectl_host }}"
-      register: master_kubelet_ver
-      changed_when: false
-      failed_when: "'v' ~ k8s_target_minor not in master_kubelet_ver.stdout"
-      when: perform_upgrade | bool
-
-    - name: Point Kubernetes APT repo to target minor version on worker
-      ansible.builtin.deb822_repository:
-        name: "{{ k8s_repo_name }}"
-        types: deb
-        uris: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_target_minor }}/deb/"
-        suites: /
-        signed_by: "{{ k8s_keyring_path }}"
-        state: present
-      register: k8s_repo_updated
-      when: perform_upgrade | bool
-
-    - name: Refresh APT cache after repo switch on worker
-      ansible.builtin.apt:
-        update_cache: true
-      when:
-        - perform_upgrade | bool
-        - k8s_repo_updated.changed | default(false)
-
-    - name: Resolve latest available kubeadm patch for target minor on worker
+    - name: Create compressed /etc archive on node
       ansible.builtin.shell: |
         set -euo pipefail
-        apt-cache madison kubeadm \
-          | awk -v minor="{{ k8s_target_minor }}" '$3 ~ ("^" minor "\\.[0-9]+-") {print $3}' \
-          | sort -V \
-          | tail -n 1
+        if [ "{{ etc_comp_cmd }}" = "zstd" ]; then
+          pipe_cmd="zstd -T0 -3"
+        else
+          pipe_cmd="gzip -n -6"
+        fi
+        tar \
+          --acls \
+          --xattrs \
+          --numeric-owner \
+          --warning=no-file-changed \
+          {{ exclude_patterns | join(' ') }} \
+          -cf - /etc | ${pipe_cmd} > "{{ remote_tmp_archive }}"
       args:
         executable: /bin/bash
-      register: resolved_worker_pkg
+      changed_when: true
+
+    - name: Stream /etc archive to gateway backup store
+      ansible.builtin.fetch:
+        src: "{{ remote_tmp_archive }}"
+        dest: "{{ backup_root }}/{{ inventory_hostname }}/{{ backup_date }}/etc.{{ etc_archive_ext }}"
+        flat: true
+        fail_on_missing: true
+
+    - name: Remove temporary archive on node
+      ansible.builtin.file:
+        path: "{{ remote_tmp_archive }}"
+        state: absent
+
+    - name: Prune expired off-node /etc backups
+      ansible.builtin.shell: |
+        set -euo pipefail
+        find "{{ backup_root }}/{{ inventory_hostname }}" -maxdepth 1 -mindepth 1 -type d -mtime "+{{ retention_days }}" -exec rm -rf {} +
+      args:
+        executable: /bin/bash
+      delegate_to: "{{ backup_delegate_host }}"
       changed_when: false
-      when: perform_upgrade | bool
-
-    - name: Set resolved worker package version
-      ansible.builtin.set_fact:
-        target_pkg_version: "{{ resolved_worker_pkg.stdout | trim }}"
-      when: perform_upgrade | bool
-
-    - name: Fail if no candidate package exists for target minor
-      ansible.builtin.assert:
-        that:
-          - target_pkg_version | length > 0
-        fail_msg: "No kubeadm candidate found for minor {{ k8s_target_minor }} on {{ inventory_hostname }}"
-      when: perform_upgrade | bool
-
-    - name: Show dry-run summary (no changes made)
-      ansible.builtin.debug:
-        msg: >-
-          Dry run on {{ inventory_hostname }}: current minor {{ current_worker_minor.stdout | trim }} ->
-          would switch repo to v{{ k8s_target_minor }}, cordon/drain, and upgrade worker.
-          Re-run with -e perform_upgrade=true to execute.
-      when: not (perform_upgrade | bool)
-
-  tasks:
-    - name: Execute worker upgrade tasks
-      when: perform_upgrade | bool
-      block:
-        - name: Cordon worker node
-          ansible.builtin.command:
-            cmd: "kubectl --kubeconfig={{ kubeconfig_path }} cordon {{ inventory_hostname }}"
-          delegate_to: "{{ kubectl_host }}"
-
-        - name: Drain worker node respecting PDBs and local storage
-          ansible.builtin.command:
-            cmd: >-
-              kubectl --kubeconfig={{ kubeconfig_path }} drain {{ inventory_hostname }}
-              --ignore-daemonsets
-              --delete-emptydir-data
-              --timeout={{ drain_timeout }}
-              --grace-period={{ drain_grace_period }}
-          delegate_to: "{{ kubectl_host }}"
-
-        - name: Unhold kubeadm, kubelet, and kubectl
-          ansible.builtin.dpkg_selections:
-            name: "{{ item }}"
-            selection: install
-          loop:
-            - kubeadm
-            - kubelet
-            - kubectl
-
-        - name: Upgrade kubeadm, kubelet, and kubectl to resolved patch
-          ansible.builtin.apt:
-            name:
-              - "kubeadm={{ target_pkg_version }}"
-              - "kubelet={{ target_pkg_version }}"
-              - "kubectl={{ target_pkg_version }}"
-            state: present
-
-        - name: Hold kubeadm, kubelet, and kubectl
-          ansible.builtin.dpkg_selections:
-            name: "{{ item }}"
-            selection: hold
-          loop:
-            - kubeadm
-            - kubelet
-            - kubectl
-
-        - name: Apply kubeadm node config upgrade
-          ansible.builtin.command:
-            cmd: kubeadm upgrade node
-
-        - name: Reload systemd and restart kubelet
-          ansible.builtin.systemd:
-            name: kubelet
-            state: restarted
-            daemon_reload: true
-
-        - name: Wait for worker node Ready
-          ansible.builtin.command:
-            cmd: "kubectl --kubeconfig={{ kubeconfig_path }} wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=180s"
-          delegate_to: "{{ kubectl_host }}"
-          changed_when: false
-
-        - name: Uncordon worker node
-          ansible.builtin.command:
-            cmd: "kubectl --kubeconfig={{ kubeconfig_path }} uncordon {{ inventory_hostname }}"
-          delegate_to: "{{ kubectl_host }}"

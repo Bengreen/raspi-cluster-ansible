@@ -216,7 +216,7 @@
           ansible.builtin.shell: |
             set -euo pipefail
             for pkg in kubelet kubectl; do
-              if dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
+              if dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -qE '^(install|hold) ok installed$'; then
                 printf '%s\n' "$pkg"
               fi
             done
@@ -224,6 +224,7 @@
             executable: /bin/bash
           register: installed_cp_k8s_pkgs
           changed_when: false
+
 
         - name: Unhold kubelet and kubectl on control plane
           ansible.builtin.dpkg_selections:

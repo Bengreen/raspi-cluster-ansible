@@ -17,6 +17,6 @@ rpi_kernel:
   dtb_name: bcm2711-rpi-4-b.dtb
   dtb_bak: /root/bcm2711-rpi-4-b.dtb.stock.bak
 kubernetes_version: "1.34.13-1.1"
+k8s_target_minor: "1.37"
 helm_version: v3.19.0
 docker_version: "5:29.10.2-1~debian.13~trixie"
-k8s_target_minor: "1.36"
