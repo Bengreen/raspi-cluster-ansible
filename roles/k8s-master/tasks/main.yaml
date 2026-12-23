@@ -1,4 +1,19 @@
 ---
+- name: Install etcdctl binary on non-Debian control plane
+  ansible.builtin.unarchive:
+    src: "https://github.com/etcd-io/etcd/releases/download/{{ etcd_version }}/etcd-{{ etcd_release_version }}-linux-{{ etcd_arch }}.tar.gz"
+    dest: /usr/local/bin
+    remote_src: true
+    extra_opts:
+      - "--strip-components=1"
+      - "--wildcards"
+      - "*/etcdctl"
+    creates: /usr/local/bin/etcdctl
+  vars:
+    etcd_arch: "{{ 'arm64' if ansible_architecture in ['aarch64', 'arm64'] else 'amd64' }}"
+  when: ansible_os_family != "Debian"
+
+
 - name: init kubeadm
   command: kubeadm init --pod-network-cidr "10.244.0.0/16"  --apiserver-cert-extra-sans=192.168.1.100
   when: kubeAdmReset

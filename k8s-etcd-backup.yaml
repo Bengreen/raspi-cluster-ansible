@@ -1,80 +1,97 @@
 ---
-- name: "Backup etcd snapshot and /etc off-node to gateway"
-  hosts: "{{ target_hosts | default('k8smaster') }}"
+- name: Backup etcd snapshot and Kubernetes PKI to control node
+  hosts: k8smaster
   become: true
-  serial: 2
+  serial: 1
   vars:
-    backup_delegate_host: gateway
-    backup_root: /srv/backups/k8s
+    backup_root: backups/k8s
     backup_date: "{{ ansible_date_time.date | default(lookup('pipe', 'date -u +%F')) }}"
     retention_days: 14
-    exclude_patterns:
-      - "--exclude=/etc/letsencrypt/archive"
-      - "--exclude=/etc/ssl/private/*.key"
+    remote_work_dir: /var/tmp/k8s-backup
+    etcd_endpoints: "https://127.0.0.1:2379"
+    etcd_cacert: /etc/kubernetes/pki/etcd/ca.crt
+    etcd_cert: /etc/kubernetes/pki/etcd/server.crt
+    etcd_key: /etc/kubernetes/pki/etcd/server.key
 
   tasks:
-    - name: Ensure off-node backup directory exists for host and date
+    - name: Ensure local backup directory exists on control node
       ansible.builtin.file:
         path: "{{ backup_root }}/{{ inventory_hostname }}/{{ backup_date }}"
         state: directory
         mode: "0700"
-      delegate_to: "{{ backup_delegate_host }}"
+      delegate_to: localhost
+      become: false
 
-    - name: Detect compression tool on node
-      ansible.builtin.shell: |
-        set -euo pipefail
-        if command -v zstd >/dev/null 2>&1; then
-          echo "zstd|tar.zst"
-        else
-          echo "gzip|tar.gz"
-        fi
-      args:
-        executable: /bin/bash
-      register: etc_compressor
-      changed_when: false
+    - name: Create, verify, archive, and fetch backup artifacts
+      block:
+        - name: Create remote work dir
+          ansible.builtin.file:
+            path: "{{ remote_work_dir }}"
+            state: directory
+            mode: "0700"
 
-    - name: Set archive facts for node
-      ansible.builtin.set_fact:
-        etc_comp_cmd: "{{ (etc_compressor.stdout | trim).split('|')[0] }}"
-        etc_archive_ext: "{{ (etc_compressor.stdout | trim).split('|')[1] }}"
-        remote_tmp_archive: "/tmp/etc-{{ inventory_hostname }}-{{ backup_date }}.{{ (etc_compressor.stdout | trim).split('|')[1] }}"
+        - name: Snapshot etcd
+          ansible.builtin.shell: |
+            set -euo pipefail
+            ETCDCTL_API=3 etcdctl snapshot save "{{ remote_work_dir }}/etcd.db" \
+              --endpoints="{{ etcd_endpoints }}" \
+              --cacert="{{ etcd_cacert }}" \
+              --cert="{{ etcd_cert }}" \
+              --key="{{ etcd_key }}"
+          args:
+            executable: /bin/bash
+          changed_when: true
 
-    - name: Create compressed /etc archive on node
-      ansible.builtin.shell: |
-        set -euo pipefail
-        if [ "{{ etc_comp_cmd }}" = "zstd" ]; then
-          pipe_cmd="zstd -T0 -3"
-        else
-          pipe_cmd="gzip -n -6"
-        fi
-        tar \
-          --acls \
-          --xattrs \
-          --numeric-owner \
-          --warning=no-file-changed \
-          {{ exclude_patterns | join(' ') }} \
-          -cf - /etc | ${pipe_cmd} > "{{ remote_tmp_archive }}"
-      args:
-        executable: /bin/bash
-      changed_when: true
+        - name: Verify etcd snapshot integrity
+          ansible.builtin.shell: |
+            set -euo pipefail
+            if command -v etcdutl >/dev/null 2>&1; then
+              etcdutl snapshot status "{{ remote_work_dir }}/etcd.db" -w table
+            else
+              ETCDCTL_API=3 etcdctl snapshot status "{{ remote_work_dir }}/etcd.db" -w table
+            fi
+          args:
+            executable: /bin/bash
+          changed_when: false
 
-    - name: Stream /etc archive to gateway backup store
-      ansible.builtin.fetch:
-        src: "{{ remote_tmp_archive }}"
-        dest: "{{ backup_root }}/{{ inventory_hostname }}/{{ backup_date }}/etc.{{ etc_archive_ext }}"
-        flat: true
-        fail_on_missing: true
+        - name: Archive Kubernetes PKI and admin kubeconfigs
+          ansible.builtin.archive:
+            path:
+              - /etc/kubernetes/pki
+              - /etc/kubernetes/admin.conf
+              - /etc/kubernetes/controller-manager.conf
+              - /etc/kubernetes/scheduler.conf
+            dest: "{{ remote_work_dir }}/k8s-pki.tar.gz"
+            format: gz
+            mode: "0600"
 
-    - name: Remove temporary archive on node
-      ansible.builtin.file:
-        path: "{{ remote_tmp_archive }}"
-        state: absent
+        - name: Compress etcd snapshot
+          ansible.builtin.command:
+            argv:
+              - gzip
+              - -f
+              - "{{ remote_work_dir }}/etcd.db"
 
-    - name: Prune expired off-node /etc backups
+        - name: Fetch backup artifacts to control node
+          ansible.builtin.fetch:
+            src: "{{ remote_work_dir }}/{{ item }}"
+            dest: "{{ backup_root }}/{{ inventory_hostname }}/{{ backup_date }}/{{ item }}"
+            flat: true
+          loop:
+            - etcd.db.gz
+            - k8s-pki.tar.gz
+      always:
+        - name: Remove remote work dir
+          ansible.builtin.file:
+            path: "{{ remote_work_dir }}"
+            state: absent
+
+    - name: Prune expired local backups on control node
       ansible.builtin.shell: |
         set -euo pipefail
         find "{{ backup_root }}/{{ inventory_hostname }}" -maxdepth 1 -mindepth 1 -type d -mtime "+{{ retention_days }}" -exec rm -rf {} +
       args:
         executable: /bin/bash
-      delegate_to: "{{ backup_delegate_host }}"
+      delegate_to: localhost
+      become: false
       changed_when: false
