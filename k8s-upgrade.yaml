@@ -8,7 +8,6 @@
     allow_kubeadm_downgrade: false
     # Set k8s_target_minor in group_vars/all.yaml (e.g. "1.36" or "1.37") or via -e k8s_target_minor=...
     kubeconfig_path: /etc/kubernetes/admin.conf
-    kubectl_delegate_host: gateway
     k8s_keyring_path: /etc/apt/keyrings/kubernetes-apt-keyring.asc
     k8s_repo_name: kubernetes
     strip_deprecated_pod_infra_flag: true
@@ -29,9 +28,9 @@
 
     - name: Confirm off-node backup exists for today
       ansible.builtin.stat:
-        path: "/srv/backups/k8s/{{ inventory_hostname }}/{{ ansible_date_time.date }}/etcd-snapshot.db"
-      delegate_to: "{{ kubectl_delegate_host }}"
+        path: "backups/k8s/{{ inventory_hostname }}/{{ ansible_date_time.date }}/etcd.db.gz"
       register: backup_check
+      delegate_to: localhost
       failed_when: not backup_check.stat.exists
 
     - name: Detect currently installed kubeadm and kubelet versions
